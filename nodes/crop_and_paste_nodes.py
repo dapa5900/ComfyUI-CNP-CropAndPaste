@@ -146,15 +146,15 @@ class CNPCrop:
                 ),
                 "reference_frame": ("INT", {"default": 0, "min": 0, "max": 1024, "step": 1}),
                 "aspect_mode": (
-                    ["none", "square", "4:3", "3:4", "16:9", "9:16", "custom"],
+                    ["none", "1:1", "custom"],
                     {"default": "none"},
                 ),
                 "aspect_custom": ("STRING", {"default": "1:1", "multiline": False}),
             }
         }
 
-    RETURN_TYPES = ("IMAGE", "MASK", "PIPE")
-    RETURN_NAMES = ("cropped_image", "cropped_mask", "pipe")
+    RETURN_TYPES = ("IMAGE", "MASK", "PIPE", "IMAGE")
+    RETURN_NAMES = ("cropped_image", "cropped_mask", "pipe", "preview_frame")
     FUNCTION = "crop_to_mask"
     CATEGORY = "Crop And Paste"
 
@@ -355,6 +355,11 @@ class CNPCrop:
             pipe_masks.append(target_mask)
             pipe_data.append([x1, y1, w, h, nw, nh])
 
+        # preview_frame: crop of the selected reference_frame, before uniformization
+        # padding; index clamped so the slider doubles as a frame picker in any mode
+        preview_idx = min(max(int(reference_frame), 0), n_images - 1)
+        preview_frame = result_images[preview_idx].unsqueeze(0)
+
         # Uniformize batch output: pad smaller crops (image: edge replicate, mask: zeros)
         sizes = {(t.shape[0], t.shape[1]) for t in result_images}
         if len(sizes) > 1:
@@ -378,6 +383,7 @@ class CNPCrop:
             torch.stack(result_images, dim=0),
             torch.stack(result_masks, dim=0),
             pipe,
+            preview_frame,
         )
 
 
@@ -391,6 +397,7 @@ class CNPPaste:
                 "mask_grow": ("INT", {"default": 0, "min": -256, "max": 256, "step": 1}),
                 "mask_blur": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1}),
                 "adjust_device": (["auto", "cpu", "cuda"], {"default": "auto"}),
+                "on_batch_mismatch": (["error", "use_first"], {"default": "use_first"}),
             }
         }
 
@@ -398,7 +405,7 @@ class CNPPaste:
     FUNCTION = "paste_from_pipe"
     CATEGORY = "Crop And Paste"
 
-    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device):
+    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device, on_batch_mismatch):
         meta, masks, orig_imgs = (
             pipe["metadata"],
             pipe["masks"],
@@ -413,10 +420,15 @@ class CNPPaste:
             indices = range(n_crop)
         elif n_meta == 1:
             indices = [0] * n_crop  # broadcast single pipe entry over whole batch
+        elif on_batch_mismatch == "use_first":
+            # Video models (H3/Seedance) often emit extra trailing frames; pair the
+            # first min(N_crop, N_meta) items and drop the surplus at the end.
+            indices = range(min(n_crop, n_meta))
         else:
             raise ValueError(
                 f"CNPPaste: cropped_image batch ({n_crop}) does not match pipe batch ({n_meta}). "
-                "Fix the upstream batch mismatch or crop with the same frame count (a pipe of 1 entry is broadcast)."
+                "Use on_batch_mismatch='use_first' to keep the first min(cropped, pipe) frames, "
+                "or fix the upstream batch."
             )
 
         if adjust_device in ("auto", "cuda") and torch.cuda.is_available():
@@ -425,8 +437,7 @@ class CNPPaste:
             grow_device = None
 
         result = []
-        for b in range(n_crop):
-            i = indices[b]
+        for b, i in enumerate(indices):
             x, y, w, h, nw, nh = meta[i].int().tolist()
 
             crop_b = cropped_image[b]

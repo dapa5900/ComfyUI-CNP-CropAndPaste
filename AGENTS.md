@@ -10,17 +10,18 @@ Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` 
   - `nw, nh` = actual crop output size per batch item **before** batch uniformization padding; CNPPaste uses them to trim padding off `cropped_image` and pipe masks before resizing back to `(w, h)`.
   - `x, y` may be **negative or extend beyond the image** (aspect-mode overflow); CNPPaste clips the paste rect to canvas bounds.
   - Batch output is uniformized: smaller crops are edge-replicated (image) / zero-padded (mask) to batch max size — see `pad_to_size`.
+- **Output slot order matters**: `RETURN_TYPES = ("IMAGE", "MASK", "PIPE", "IMAGE")`, names `(cropped_image, cropped_mask, pipe, preview_frame)`. ComfyUI links address outputs by slot index — never insert before the existing three. `preview_frame` = crop of frame `reference_frame` (index clamped to batch), captured **before** uniformization padding; it doubles as a frame picker in any box mode.
 - **CNPPaste blend**: `crop_img * mask_exp + canvas * (1.0 - mask_exp)` where `mask_exp = mask.unsqueeze(-1).expand(-1, -1, 3)`.
 - **Empty mask**: CNPCrop passes full image/mask through with metadata `[0, 0, W, H, W, H]` for single images; in multi-item batches an empty-mask frame uses the batch **union box** instead (keeps batch sizes bounded). In CNPPaste the all-zero mask makes the blend a no-op — there is **no** early continue there.
 - **CNPPaste always resizes** `cropped_image` back to the original padded crop box `(w, h)` with LANCZOS (output may be any size), re-interpolates the mask to the actual resized shape, and slices channels to `:3` **before** the PIL conversion (`Image.fromarray(mode="RGB")` raises on 4-channel data).
-- **Batch broadcast**: in CNPCrop, a batch-1 mask/image is broadcast to the other batch; mismatched sizes (>1 vs >1) → `ValueError`. In CNPPaste, a pipe with 1 metadata entry is broadcast over the whole `cropped_image` batch; otherwise `N_crop != N_meta` → `ValueError` (surfaced clearly because upstream video tools can produce off-by-one batches).
+- **Batch broadcast**: in CNPCrop, a batch-1 mask/image is broadcast to the other batch; mismatched sizes (>1 vs >1) → `ValueError`. In CNPPaste, a pipe with 1 metadata entry is broadcast over the whole `cropped_image` batch; other mismatches follow `on_batch_mismatch`: `use_first` (**default**) keeps the first `min(N_crop, N_meta)` items (video models like H3/Seedance emit extra trailing frames, e.g. 96 in → 97 out), `error` raises `ValueError`.
 
 ## CNPCrop batch box modes (`batch_box` widget)
 
 - `per_frame` (default): each frame's own mask bbox → own box (legacy behavior).
 - `union`: one fixed box (size and position) covering all frames' mask bboxes.
 - `reference_fixed` / `reference_follow`: box from mask of frame `reference_frame` (0-based; empty reference mask → `ValueError`). `_fixed` keeps position, `_follow` re-centers the fixed-size box on each frame's mask center (clamped to image unless aspect mode allows overflow).
-- Aspect ratio (`aspect_mode` + `aspect_custom` "W:H"): `enforce_aspect` grows the box to the target ratio (dims rounded **up** to div_factor, original box always contained). Then overflow beyond the image is allowed and filled black with mask 0 (`extract_padded`). With `aspect_mode="none"` the legacy clamp-to-bounds path is bit-identical.
+- Aspect ratio (`aspect_mode` + `aspect_custom` "W:H"): dropdown is `["none", "1:1", "custom"]`, but `parse_aspect_ratio` still accepts legacy saved values (`"square"`, `"4:3"`, `"16:9"`, …). `enforce_aspect` grows the box to the target ratio (dims rounded **up** to div_factor, original box always contained). Then overflow beyond the image is allowed and filled black with mask 0 (`extract_padded`). With `aspect_mode="none"` the legacy clamp-to-bounds path is bit-identical.
 
 ## CNPPaste mask adjustment (`adjust_mask` helper)
 
