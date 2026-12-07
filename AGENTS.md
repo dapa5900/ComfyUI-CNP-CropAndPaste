@@ -1,17 +1,26 @@
 # ComfyUI Crop and Paste Nodes
 
-Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` (composites cropped image back onto original using pipe).
+Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` (composites cropped image back onto original using pipe). Batch-oriented: designed for video frame batches (N frames + N masks).
 
 ## Critical conventions
 
 - **Node class name = registration key** in `NODE_CLASS_MAPPINGS`. Must match exactly.
 - **PIPE dict** = `{"metadata": tensor[N, [x, y, w, h, nw, nh]], "original_images": tensor, "masks": tensor}`.
   - `masks` stores the **cropped/resized** masks (one per batch item), **not** the original full-image masks.
-  - `nw, nh` are **stored but never read** by CNPPaste (only `x, y, w, h` used).
-  - **Uniform crops assumed across batch** — `torch.stack` on cropped masks of differing sizes would fail.
+  - `nw, nh` = actual crop output size per batch item **before** batch uniformization padding; CNPPaste uses them to trim padding off `cropped_image` and pipe masks before resizing back to `(w, h)`.
+  - `x, y` may be **negative or extend beyond the image** (aspect-mode overflow); CNPPaste clips the paste rect to canvas bounds.
+  - Batch output is uniformized: smaller crops are edge-replicated (image) / zero-padded (mask) to batch max size — see `pad_to_size`.
 - **CNPPaste blend**: `crop_img * mask_exp + canvas * (1.0 - mask_exp)` where `mask_exp = mask.unsqueeze(-1).expand(-1, -1, 3)`.
-- **Empty mask**: CNPCrop passes full image/mask through with metadata `[0, 0, W, H, W, H]` (early continue in crop loop); in CNPPaste the all-zero mask makes the blend a no-op — there is **no** early continue there.
-- **CNPPaste always resizes** `cropped_image` back to the original padded crop box `(w, h)` with LANCZOS (output may be any size, not just `nw, nh`), re-interpolates the mask to the actual resized shape, and slices channels to `:3` **before** the PIL conversion (`Image.fromarray(mode="RGB")` raises on 4-channel data).
+- **Empty mask**: CNPCrop passes full image/mask through with metadata `[0, 0, W, H, W, H]` for single images; in multi-item batches an empty-mask frame uses the batch **union box** instead (keeps batch sizes bounded). In CNPPaste the all-zero mask makes the blend a no-op — there is **no** early continue there.
+- **CNPPaste always resizes** `cropped_image` back to the original padded crop box `(w, h)` with LANCZOS (output may be any size), re-interpolates the mask to the actual resized shape, and slices channels to `:3` **before** the PIL conversion (`Image.fromarray(mode="RGB")` raises on 4-channel data).
+- **Batch broadcast**: in CNPCrop, a batch-1 mask/image is broadcast to the other batch; mismatched sizes (>1 vs >1) → `ValueError`. In CNPPaste, a pipe with 1 metadata entry is broadcast over the whole `cropped_image` batch; otherwise `N_crop != N_meta` → `ValueError` (surfaced clearly because upstream video tools can produce off-by-one batches).
+
+## CNPCrop batch box modes (`batch_box` widget)
+
+- `per_frame` (default): each frame's own mask bbox → own box (legacy behavior).
+- `union`: one fixed box (size and position) covering all frames' mask bboxes.
+- `reference_fixed` / `reference_follow`: box from mask of frame `reference_frame` (0-based; empty reference mask → `ValueError`). `_fixed` keeps position, `_follow` re-centers the fixed-size box on each frame's mask center (clamped to image unless aspect mode allows overflow).
+- Aspect ratio (`aspect_mode` + `aspect_custom` "W:H"): `enforce_aspect` grows the box to the target ratio (dims rounded **up** to div_factor, original box always contained). Then overflow beyond the image is allowed and filled black with mask 0 (`extract_padded`). With `aspect_mode="none"` the legacy clamp-to-bounds path is bit-identical.
 
 ## CNPPaste mask adjustment (`adjust_mask` helper)
 
@@ -28,19 +37,19 @@ Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` 
 |------|-------|-------|-------|
 | IMAGE | (B, H, W, 3) or (H, W, 3) | float32 | [0, 1] |
 | MASK | (B, H, W) or (H, W) | float32 | [0, 1] |
-| PIPE metadata | (N, 6) | float32 | pixel coords |
+| PIPE metadata | (N, 6) | float32 | pixel coords, may be negative (overflow) |
 
 Always unsqueeze batch dim for uniform handling. Use `.permute(2,0,1)` for CHW conversion (no-resize path only).
 
 ## Padding modes
 
 - `padding_mode` dropdown: `"pixels"` (INT 0–1024) or `"percent"` (INT 0–100). Both INT widgets always present but only the active one is consumed.
-- Percent mode computes `round(bbox_diag * padding_percent / 100.0)` where `bbox_diag = sqrt(w² + h²)`.
+- Percent mode computes `round(bbox_diag * padding_percent / 100.0)` where `bbox_diag = sqrt(w² + h²)` (of the raw/union/reference bbox, before padding).
 
 ## Divisible_by centering
 
 - `divisible_by` is a **string dropdown** (choices `"2","4","8","16","32","64"`), cast to int at runtime.
-- Crop box is centered on mask bbox center. Half-extent from center is **rounded to nearest div_factor** (not ceil), then doubled: `hw = max(div_factor, round(half_w / div_factor) * div_factor)`, `w = 2 * hw`. Clamp to image bounds after centering.
+- Crop box is centered on mask bbox center. Half-extent from center is **rounded to nearest div_factor** (not ceil), then doubled: `hw = max(div_factor, round(half_w / div_factor) * div_factor)`, `w = 2 * hw`. Clamp to image bounds after centering (only when `aspect_mode="none"`).
 
 ## Mask interpolation
 
@@ -53,12 +62,16 @@ Use `PIL.Image.Resampling.LANCZOS` when `resize_enabled=True`. Convert via `(ten
 ## Commands
 
 ```powershell
-# Syntax check only (no test suite, no lint config committed)
+# Syntax check (no lint config committed); use the portable embedded python for anything importing torch
 python -m py_compile nodes/crop_and_paste_nodes.py
 python -m py_compile __init__.py
+
+# Manual smoke tests: load module via importlib from a scratch script (nodes/ has no __init__.py),
+# compare against `git show HEAD:nodes/crop_and_paste_nodes.py` for legacy bit-identity checks
+& "C:\AITOOLS\COMFYUI\ComfyUI_windows_portable\python_embeded\python.exe" <test_script.py>
 ```
 
-**No tests exist** — must verify manually in ComfyUI. No `ruff`, `mypy`, or `pre-commit` config in `pyproject.toml`.
+**No committed test suite** — verify manually in ComfyUI; scratch test scripts go to Temp. No `ruff`, `mypy`, or `pre-commit` config in `pyproject.toml`.
 
 ## Web assets
 

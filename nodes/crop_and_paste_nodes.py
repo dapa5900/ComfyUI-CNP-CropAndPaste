@@ -44,6 +44,85 @@ def adjust_mask(mask, grow, blur, grow_device=None):
     return mask
 
 
+def parse_aspect_ratio(mode, custom):
+    """Return width/height ratio float, or None for 'none'."""
+    if mode == "none":
+        return None
+    if mode == "square":
+        return 1.0
+    text = custom if mode == "custom" else mode
+    try:
+        w, h = text.strip().lower().replace("x", ":").split(":")
+        ratio = float(w) / float(h)
+    except Exception:
+        raise ValueError(f"CNPCrop: invalid aspect ratio '{text}', expected format like '16:9'")
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError(f"CNPCrop: invalid aspect ratio '{text}'")
+    return ratio
+
+
+def round_up_div(value, div):
+    return max(div, int(math.ceil(value / div)) * div)
+
+
+def enforce_aspect(w, h, ratio, div):
+    """Grow (w, h) minimally so that w/h == ratio (within div rounding) and both dims stay >= original."""
+    L = max(w, h)
+    if ratio >= 1.0:
+        w2 = max(L, w)
+        h2 = round_up_div(w2 / ratio, div)
+        if h2 < h:
+            h2 = round_up_div(h, div)
+            w2 = round_up_div(h2 * ratio, div)
+    else:
+        h2 = max(L, h)
+        w2 = round_up_div(h2 * ratio, div)
+        if w2 < w:
+            w2 = round_up_div(w, div)
+            h2 = round_up_div(w2 / ratio, div)
+    return w2, h2
+
+
+def union_bbox(bboxes):
+    """Union of (x_min, x_max, y_min, y_max, ...) tuples; None if all empty."""
+    valid = [bb for bb in bboxes if bb[0] is not None]
+    if not valid:
+        return None
+    x_min = min(bb[0] for bb in valid)
+    x_max = max(bb[1] for bb in valid)
+    y_min = min(bb[2] for bb in valid)
+    y_max = max(bb[3] for bb in valid)
+    return (x_min, x_max, y_min, y_max, x_max - x_min + 1, y_max - y_min + 1)
+
+
+def extract_padded(img, msk, x1, y1, w, h):
+    """Extract (x1, y1, w, h) allowing overflow: image filled with 0, mask with 0 outside."""
+    H, W = img.shape[0], img.shape[1]
+    sx1, sy1 = max(0, x1), max(0, y1)
+    sx2, sy2 = min(W, x1 + w), min(H, y1 + h)
+    out_img = torch.zeros(h, w, img.shape[2], dtype=img.dtype, device=img.device)
+    out_msk = torch.zeros(h, w, dtype=msk.dtype, device=msk.device)
+    if sx2 > sx1 and sy2 > sy1:
+        out_img[sy1 - y1:sy2 - y1, sx1 - x1:sx2 - x1] = img[sy1:sy2, sx1:sx2]
+        out_msk[sy1 - y1:sy2 - y1, sx1 - x1:sx2 - x1] = msk[sy1:sy2, sx1:sx2]
+    return out_img, out_msk
+
+
+def pad_to_size(img, msk, OH, OW):
+    """Pad crop to (OH, OW): image edge-replicated right/bottom, mask zero-padded."""
+    h, w = img.shape[0], img.shape[1]
+    if h == OH and w == OW:
+        return img, msk
+    out = img
+    if w < OW:
+        out = torch.cat([out, out[:, -1:, :].repeat(1, OW - w, 1)], dim=1)
+    if h < OH:
+        out = torch.cat([out, out[-1:, :, :].repeat(OH - h, 1, 1)], dim=0)
+    om = torch.zeros(OH, OW, dtype=msk.dtype, device=msk.device)
+    om[:h, :w] = msk
+    return out, om
+
+
 class CNPCrop:
     @classmethod
     def INPUT_TYPES(cls):
@@ -61,6 +140,16 @@ class CNPCrop:
                     {"default": 1024, "min": 256, "max": 4096, "step": 2},
                 ),
                 "divisible_by": (div_options, {"default": "2"}),
+                "batch_box": (
+                    ["per_frame", "union", "reference_fixed", "reference_follow"],
+                    {"default": "per_frame"},
+                ),
+                "reference_frame": ("INT", {"default": 0, "min": 0, "max": 1024, "step": 1}),
+                "aspect_mode": (
+                    ["none", "square", "4:3", "3:4", "16:9", "9:16", "custom"],
+                    {"default": "none"},
+                ),
+                "aspect_custom": ("STRING", {"default": "1:1", "multiline": False}),
             }
         }
 
@@ -69,59 +158,150 @@ class CNPCrop:
     FUNCTION = "crop_to_mask"
     CATEGORY = "Crop And Paste"
 
+    def _make_box(self, bbox, img_w, img_h):
+        """Padding + divisible-by centering for one raw bbox. Returns (x1, y1, w, h).
+        With aspect set the box may overflow image bounds (filled at extraction)."""
+        x_min, x_max, y_min, y_max, raw_w, raw_h = bbox
+        if self.padding_mode == "percent":
+            bbox_diag = math.sqrt(raw_w**2 + raw_h**2)
+            effective_padding = round(bbox_diag * self.padding_percent / 100.0)
+        else:
+            effective_padding = self.padding_pixels
+
+        x1, y1 = max(0, x_min - effective_padding), max(0, y_min - effective_padding)
+        x2, y2 = min(img_w, x_max + effective_padding + 1), min(img_h, y_max + effective_padding + 1)
+        w_base, h_base = x2 - x1, y2 - y1
+
+        bbox_cx = (x_min + x_max) / 2.0
+        bbox_cy = (y_min + y_max) / 2.0
+
+        hw = max(self.div_factor, round((w_base / 2.0) / self.div_factor) * self.div_factor)
+        hh = max(self.div_factor, round((h_base / 2.0) / self.div_factor) * self.div_factor)
+
+        w = 2 * hw
+        h = 2 * hh
+
+        x1 = round(bbox_cx - hw)
+        y1 = round(bbox_cy - hh)
+
+        if self.ratio is not None:
+            w, h = enforce_aspect(w, h, self.ratio, self.div_factor)
+            x1 = round(bbox_cx - w / 2.0)
+            y1 = round(bbox_cy - h / 2.0)
+            return x1, y1, w, h
+
+        x1 = max(0, min(x1, img_w - w))
+        y1 = max(0, min(y1, img_h - h))
+        return x1, y1, w, h
+
     def crop_to_mask(
-        self, image, mask, padding_mode, padding_pixels, padding_percent, resize_enabled, longer_side, divisible_by
+        self,
+        image,
+        mask,
+        padding_mode,
+        padding_pixels,
+        padding_percent,
+        resize_enabled,
+        longer_side,
+        divisible_by,
+        batch_box,
+        reference_frame,
+        aspect_mode,
+        aspect_custom,
     ):
-        div_factor = int(divisible_by)
+        self.div_factor = int(divisible_by)
+        self.padding_mode = padding_mode
+        self.padding_pixels = padding_pixels
+        self.padding_percent = padding_percent
+        self.ratio = parse_aspect_ratio(aspect_mode, aspect_custom)
+        div_factor = self.div_factor
+
         if image.dim() == 3:
             image = image.unsqueeze(0)
         if mask.dim() == 2:
             mask = mask.unsqueeze(0)
-        n_images, img_h, img_w, _ = image.shape
+        n_images = image.shape[0]
+        img_h, img_w = image.shape[1], image.shape[2]
+
+        # Batch broadcast: batch-1 mask/image applies to the whole other batch
+        n_masks = mask.shape[0]
+        if n_masks == 1 and n_images > 1:
+            mask = mask.expand(n_images, *mask.shape[1:])
+        elif n_images == 1 and n_masks > 1:
+            image = image.expand(n_masks, *image.shape[1:])
+            n_images = n_masks
+        elif n_images != n_masks:
+            raise ValueError(
+                f"CNPCrop: image batch ({n_images}) does not match mask batch ({n_masks}); "
+                "a batch of 1 is broadcast, otherwise sizes must be equal"
+            )
+
+        bboxes = [find_bbox(mask[b]) for b in range(n_images)]
+
+        # Resolve crop box per frame
+        boxes = []
+        if batch_box == "per_frame":
+            fallback_box = None
+            ub = union_bbox(bboxes)
+            if ub is not None:
+                fallback_box = self._make_box(ub, img_w, img_h)
+            for bb in bboxes:
+                if bb[0] is None:
+                    # Empty mask: legacy full-image passthrough for single images,
+                    # union box of the batch otherwise (keeps batch sizes bounded)
+                    boxes.append(fallback_box if (n_images > 1 and fallback_box is not None) else None)
+                else:
+                    boxes.append(self._make_box(bb, img_w, img_h))
+        elif batch_box == "union":
+            ub = union_bbox(bboxes)
+            if ub is None:
+                boxes = [None] * n_images
+            else:
+                boxes = [self._make_box(ub, img_w, img_h)] * n_images
+        else:  # reference_fixed / reference_follow
+            ref = int(reference_frame)
+            if not (0 <= ref < n_images):
+                raise ValueError(f"CNPCrop: reference_frame {ref} out of range (batch has {n_images} items)")
+            if bboxes[ref][0] is None:
+                raise ValueError(f"CNPCrop: mask of reference_frame {ref} is empty")
+            fixed_box = self._make_box(bboxes[ref], img_w, img_h)
+            if batch_box == "reference_fixed":
+                boxes = [fixed_box] * n_images
+            else:
+                _, _, w, h = fixed_box
+                for bb in bboxes:
+                    if bb[0] is None:
+                        boxes.append(fixed_box)
+                        continue
+                    cx = (bb[0] + bb[1]) / 2.0
+                    cy = (bb[2] + bb[3]) / 2.0
+                    x1 = round(cx - w / 2.0)
+                    y1 = round(cy - h / 2.0)
+                    if self.ratio is None:
+                        x1 = max(0, min(x1, img_w - w))
+                        y1 = max(0, min(y1, img_h - h))
+                    boxes.append((x1, y1, w, h))
 
         result_images, result_masks, pipe_masks, pipe_data = [], [], [], []
 
         for b in range(n_images):
             img, msk = image[b], mask[b]
-            x_min, x_max, y_min, y_max, raw_w, raw_h = find_bbox(msk)
+            box = boxes[b]
 
-            if x_min is None:
+            if box is None:
                 pipe_data.append([0, 0, img_w, img_h, img_w, img_h])
                 result_images.append(img)
                 result_masks.append(msk)
                 pipe_masks.append(msk)
                 continue
 
-            if padding_mode == "percent":
-                bbox_diag = math.sqrt(raw_w**2 + raw_h**2)
-                effective_padding = round(bbox_diag * padding_percent / 100.0)
+            x1, y1, w, h = box
+
+            if x1 < 0 or y1 < 0 or x1 + w > img_w or y1 + h > img_h:
+                target_img, target_mask = extract_padded(img, msk, x1, y1, w, h)
             else:
-                effective_padding = padding_pixels
-
-            x1, y1 = max(0, x_min - effective_padding), max(0, y_min - effective_padding)
-            x2, y2 = min(img_w, x_max + effective_padding + 1), min(img_h, y_max + effective_padding + 1)
-            w_base, h_base = x2 - x1, y2 - y1
-
-            bbox_cx = (x_min + x_max) / 2.0
-            bbox_cy = (y_min + y_max) / 2.0
-
-            half_w = w_base / 2.0
-            half_h = h_base / 2.0
-
-            hw = max(div_factor, round(half_w / div_factor) * div_factor)
-            hh = max(div_factor, round(half_h / div_factor) * div_factor)
-
-            w = 2 * hw
-            h = 2 * hh
-
-            x1 = round(bbox_cx - hw)
-            y1 = round(bbox_cy - hh)
-
-            x1 = max(0, min(x1, img_w - w))
-            y1 = max(0, min(y1, img_h - h))
-
-            target_img = img[y1 : y1 + h, x1 : x1 + w, :]
-            target_mask = msk[y1 : y1 + h, x1 : x1 + w]
+                target_img = img[y1 : y1 + h, x1 : x1 + w, :]
+                target_mask = msk[y1 : y1 + h, x1 : x1 + w]
 
             if resize_enabled:
                 pil_img = Image.fromarray(
@@ -175,6 +355,20 @@ class CNPCrop:
             pipe_masks.append(target_mask)
             pipe_data.append([x1, y1, w, h, nw, nh])
 
+        # Uniformize batch output: pad smaller crops (image: edge replicate, mask: zeros)
+        sizes = {(t.shape[0], t.shape[1]) for t in result_images}
+        if len(sizes) > 1:
+            oh = max(s[0] for s in sizes)
+            ow = max(s[1] for s in sizes)
+            padded_imgs, padded_masks = [], []
+            for img, msk in zip(result_images, result_masks):
+                pi, pm = pad_to_size(img, msk, oh, ow)
+                padded_imgs.append(pi)
+                padded_masks.append(pm)
+            result_images = padded_imgs
+            result_masks = padded_masks
+            pipe_masks = [m.clone() for m in result_masks]
+
         pipe = {
             "metadata": torch.tensor(pipe_data, dtype=torch.float32),
             "original_images": image,
@@ -205,25 +399,46 @@ class CNPPaste:
     CATEGORY = "Crop And Paste"
 
     def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device):
-        if adjust_device in ("auto", "cuda") and torch.cuda.is_available():
-            grow_device = torch.device("cuda")
-        else:
-            grow_device = None
         meta, masks, orig_imgs = (
             pipe["metadata"],
             pipe["masks"],
             pipe["original_images"],
         )
+        if cropped_image.dim() == 3:
+            cropped_image = cropped_image.unsqueeze(0)
+
+        n_crop = cropped_image.shape[0]
+        n_meta = meta.shape[0]
+        if n_meta == n_crop:
+            indices = range(n_crop)
+        elif n_meta == 1:
+            indices = [0] * n_crop  # broadcast single pipe entry over whole batch
+        else:
+            raise ValueError(
+                f"CNPPaste: cropped_image batch ({n_crop}) does not match pipe batch ({n_meta}). "
+                "Fix the upstream batch mismatch or crop with the same frame count (a pipe of 1 entry is broadcast)."
+            )
+
+        if adjust_device in ("auto", "cuda") and torch.cuda.is_available():
+            grow_device = torch.device("cuda")
+        else:
+            grow_device = None
+
         result = []
-        for b in range(cropped_image.shape[0]):
-            x, y, w, h, nw, nh = meta[b].int().tolist()
+        for b in range(n_crop):
+            i = indices[b]
+            x, y, w, h, nw, nh = meta[i].int().tolist()
+
+            crop_b = cropped_image[b]
+            if crop_b.shape[2] != 3:
+                crop_b = crop_b[:, :, :3]
+            # Trim uniformization padding (metadata stores the true crop size)
+            if nh > 0 and nw > 0 and crop_b.shape[0] >= nh and crop_b.shape[1] >= nw:
+                crop_b = crop_b[:nh, :nw, :]
 
             # Resize to match original crop box (padded size)
-            crop_src = cropped_image[b]
-            if crop_src.shape[2] != 3:
-                crop_src = crop_src[:, :, :3]
             pil_img = Image.fromarray(
-                (crop_src.cpu().numpy() * 255).astype(np.uint8), mode="RGB"
+                (crop_b.cpu().numpy() * 255).astype(np.uint8), mode="RGB"
             )
             crop_img_resized = (
                 torch.tensor(
@@ -233,15 +448,19 @@ class CNPPaste:
                 / 255.0
             )
 
+            mask_i = masks[i]
+            if nh > 0 and nw > 0 and mask_i.shape[0] >= nh and mask_i.shape[1] >= nw:
+                mask_i = mask_i[:nh, :nw]
+
             mask_resized = (
                 torch.nn.functional.interpolate(
-                    masks[b].unsqueeze(0).unsqueeze(0), size=(h, w), mode="nearest"
+                    mask_i.unsqueeze(0).unsqueeze(0), size=(h, w), mode="nearest"
                 )
                 .squeeze(0)
                 .squeeze(0)
             )
 
-            canvas = orig_imgs[b].clone()
+            canvas = orig_imgs[min(i, orig_imgs.shape[0] - 1)].clone()
             crop_img_resized = crop_img_resized.to(canvas.device)
 
             # Use actual resulting shapes
@@ -256,12 +475,22 @@ class CNPPaste:
                 .squeeze(0)
             )
             mask_resized_final = adjust_mask(mask_resized_final, mask_grow, mask_blur, grow_device)
-            mask_exp = mask_resized_final.unsqueeze(-1).expand(-1, -1, 3)
 
-            # Blend
-            canvas[y : y + actual_h, x : x + actual_w, :3] = (
-                crop_img_resized * mask_exp
-            ) + (canvas[y : y + actual_h, x : x + actual_w, :3] * (1.0 - mask_exp))
+            # Clip paste box to canvas bounds (crop box may overflow the image)
+            ch, cw = canvas.shape[0], canvas.shape[1]
+            dx1, dy1 = max(0, x), max(0, y)
+            dx2, dy2 = min(cw, x + actual_w), min(ch, y + actual_h)
+            if dx2 > dx1 and dy2 > dy1:
+                sx1, sy1 = dx1 - x, dy1 - y
+                sw, sh = dx2 - dx1, dy2 - dy1
+                m_exp = (
+                    mask_resized_final[sy1 : sy1 + sh, sx1 : sx1 + sw]
+                    .unsqueeze(-1)
+                    .expand(-1, -1, 3)
+                )
+                canvas[dy1:dy2, dx1:dx2, :3] = (
+                    crop_img_resized[sy1 : sy1 + sh, sx1 : sx1 + sw] * m_exp
+                ) + (canvas[dy1:dy2, dx1:dx2, :3] * (1.0 - m_exp))
             result.append(canvas)
 
         return (torch.stack(result, dim=0),)
