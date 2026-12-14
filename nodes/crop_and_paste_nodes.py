@@ -236,6 +236,14 @@ class CNPCrop:
                 "a batch of 1 is broadcast, otherwise sizes must be equal"
             )
 
+        # Masks created at a different resolution than the image (e.g. auto-masking
+        # on a downscaled copy): rescale to image resolution so bboxes and slices
+        # are in original image space.
+        if mask.shape[1] != img_h or mask.shape[2] != img_w:
+            mask = torch.nn.functional.interpolate(
+                mask.unsqueeze(1), size=(img_h, img_w), mode="nearest"
+            ).squeeze(1)
+
         bboxes = [find_bbox(mask[b]) for b in range(n_images)]
 
         # Resolve crop box per frame
@@ -373,6 +381,11 @@ class CNPCrop:
             result_images = padded_imgs
             result_masks = padded_masks
             pipe_masks = [m.clone() for m in result_masks]
+            for row in pipe_data:
+                row.extend([ow - int(row[4]), oh - int(row[5])])  # pad_right, pad_bottom
+        else:
+            for row in pipe_data:
+                row.extend([0, 0])
 
         pipe = {
             "metadata": torch.tensor(pipe_data, dtype=torch.float32),
@@ -398,6 +411,7 @@ class CNPPaste:
                 "mask_blur": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1}),
                 "adjust_device": (["auto", "cpu", "cuda"], {"default": "auto"}),
                 "on_batch_mismatch": (["error", "use_first"], {"default": "use_first"}),
+                "resize_incoming": (["auto", "off"], {"default": "auto"}),
             }
         }
 
@@ -405,7 +419,7 @@ class CNPPaste:
     FUNCTION = "paste_from_pipe"
     CATEGORY = "Crop And Paste"
 
-    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device, on_batch_mismatch):
+    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device, on_batch_mismatch, resize_incoming):
         meta, masks, orig_imgs = (
             pipe["metadata"],
             pipe["masks"],
@@ -438,13 +452,31 @@ class CNPPaste:
 
         result = []
         for b, i in enumerate(indices):
-            x, y, w, h, nw, nh = meta[i].int().tolist()
+            row = meta[i]
+            x, y, w, h, nw, nh = row[:6].int().tolist()
+            pad_r, pad_b = row[6:8].int().tolist() if meta.shape[1] >= 8 else (0, 0)
 
             crop_b = cropped_image[b]
             if crop_b.shape[2] != 3:
                 crop_b = crop_b[:, :, :3]
+            ih, iw = crop_b.shape[0], crop_b.shape[1]
+            exp_h, exp_w = nh + pad_b, nw + pad_r
+            # Intermediate nodes (nano-Banana "2K", upscalers) may change the crop
+            # size: scale back to the expected padded crop size before trimming.
+            if resize_incoming != "off" and (ih, iw) != (exp_h, exp_w) and nh > 0 and nw > 0:
+                pil_in = Image.fromarray(
+                    (crop_b.cpu().numpy() * 255).astype(np.uint8), mode="RGB"
+                )
+                crop_b = (
+                    torch.tensor(
+                        np.array(pil_in.resize((exp_w, exp_h), Image.Resampling.LANCZOS)),
+                        dtype=torch.float32,
+                    )
+                    / 255.0
+                )
+                ih, iw = exp_h, exp_w
             # Trim uniformization padding (metadata stores the true crop size)
-            if nh > 0 and nw > 0 and crop_b.shape[0] >= nh and crop_b.shape[1] >= nw:
+            if nh > 0 and nw > 0 and ih >= nh and iw >= nw:
                 crop_b = crop_b[:nh, :nw, :]
 
             # Resize to match original crop box (padded size)
