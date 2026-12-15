@@ -409,9 +409,6 @@ class CNPPaste:
                 "pipe": ("PIPE",),
                 "mask_grow": ("INT", {"default": 0, "min": -256, "max": 256, "step": 1}),
                 "mask_blur": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1}),
-                "adjust_device": (["auto", "cpu", "cuda"], {"default": "auto"}),
-                "on_batch_mismatch": (["error", "use_first"], {"default": "use_first"}),
-                "resize_incoming": (["auto", "off"], {"default": "auto"}),
             }
         }
 
@@ -419,7 +416,9 @@ class CNPPaste:
     FUNCTION = "paste_from_pipe"
     CATEGORY = "Crop And Paste"
 
-    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device, on_batch_mismatch, resize_incoming):
+    # Fixed behavior (no widgets): grow on GPU when available, batch mismatch keeps
+    # the first min(cropped, pipe) frames, off-size incoming crops are rescaled back.
+    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device="auto", on_batch_mismatch="use_first", resize_incoming="auto"):
         meta, masks, orig_imgs = (
             pipe["metadata"],
             pipe["masks"],
