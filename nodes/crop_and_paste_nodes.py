@@ -95,12 +95,13 @@ def union_bbox(bboxes):
     return (x_min, x_max, y_min, y_max, x_max - x_min + 1, y_max - y_min + 1)
 
 
-def extract_padded(img, msk, x1, y1, w, h):
-    """Extract (x1, y1, w, h) allowing overflow: image filled with 0, mask with 0 outside."""
+def extract_padded(img, msk, x1, y1, w, h, fill_rgb=(0.0, 0.0, 0.0)):
+    """Extract (x1, y1, w, h) allowing overflow: image filled with fill_rgb, mask with 0 outside."""
     H, W = img.shape[0], img.shape[1]
     sx1, sy1 = max(0, x1), max(0, y1)
     sx2, sy2 = min(W, x1 + w), min(H, y1 + h)
-    out_img = torch.zeros(h, w, img.shape[2], dtype=img.dtype, device=img.device)
+    fill = torch.tensor(list(fill_rgb), dtype=img.dtype, device=img.device)
+    out_img = fill.expand(h, w, img.shape[2]).clone()
     out_msk = torch.zeros(h, w, dtype=msk.dtype, device=msk.device)
     if sx2 > sx1 and sy2 > sy1:
         out_img[sy1 - y1:sy2 - y1, sx1 - x1:sx2 - x1] = img[sy1:sy2, sx1:sx2]
@@ -150,6 +151,8 @@ class CNPCrop:
                     {"default": "none"},
                 ),
                 "aspect_custom": ("STRING", {"default": "1:1", "multiline": False}),
+                "fill_mode": (["black", "white", "gray", "custom"], {"default": "black"}),
+                "fill_custom": ("STRING", {"default": "#000000", "multiline": False}),
             }
         }
 
@@ -194,6 +197,48 @@ class CNPCrop:
         y1 = max(0, min(y1, img_h - h))
         return x1, y1, w, h
 
+    @staticmethod
+    def _parse_fill_color(fill_mode, fill_custom):
+        """Resolve fill_mode/fill_custom to (r, g, b) floats in 0-1.
+        fill_custom accepts '#RRGGBB', 'RRGGBB', 3-digit hex, or 'r, g, b' (0-255)."""
+        if fill_mode == "black":
+            return (0.0, 0.0, 0.0)
+        if fill_mode == "white":
+            return (1.0, 1.0, 1.0)
+        if fill_mode == "gray":
+            return (0.5, 0.5, 0.5)
+        s = str(fill_custom).strip().lstrip("#")
+        if "," in s:
+            parts = [p.strip() for p in s.split(",")]
+            if len(parts) != 3:
+                raise ValueError(
+                    "CNPCrop fill_custom: expected '#RRGGBB' or 'r, g, b' (0-255), got %r" % fill_custom
+                )
+            try:
+                vals = [int(p) for p in parts]
+            except ValueError:
+                raise ValueError(
+                    "CNPCrop fill_custom RGB values must be integers 0-255, got %r" % fill_custom
+                )
+            if any(v < 0 or v > 255 for v in vals):
+                raise ValueError(
+                    "CNPCrop fill_custom RGB values must be in 0-255, got %r" % fill_custom
+                )
+            return (vals[0] / 255.0, vals[1] / 255.0, vals[2] / 255.0)
+        if len(s) == 3:
+            s = "".join(c * 2 for c in s)
+        if len(s) != 6:
+            raise ValueError(
+                "CNPCrop fill_custom: expected '#RRGGBB' or 'r, g, b' (0-255), got %r" % fill_custom
+            )
+        try:
+            rgb = [int(s[i:i + 2], 16) for i in (0, 2, 4)]
+        except ValueError:
+            raise ValueError(
+                "CNPCrop fill_custom: invalid hex color %r (expected '#RRGGBB')" % fill_custom
+            )
+        return (rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+
     def crop_to_mask(
         self,
         image,
@@ -208,12 +253,16 @@ class CNPCrop:
         reference_frame,
         aspect_mode,
         aspect_custom,
+        fill_mode="black",
+        fill_custom="#000000",
     ):
         self.div_factor = int(divisible_by)
         self.padding_mode = padding_mode
         self.padding_pixels = padding_pixels
         self.padding_percent = padding_percent
         self.ratio = parse_aspect_ratio(aspect_mode, aspect_custom)
+        # Fill color for aspect-overflow area outside the image (mask stays 0 there)
+        self.fill_rgb = self._parse_fill_color(fill_mode, fill_custom)
         div_factor = self.div_factor
 
         if image.dim() == 3:
@@ -306,7 +355,7 @@ class CNPCrop:
             x1, y1, w, h = box
 
             if x1 < 0 or y1 < 0 or x1 + w > img_w or y1 + h > img_h:
-                target_img, target_mask = extract_padded(img, msk, x1, y1, w, h)
+                target_img, target_mask = extract_padded(img, msk, x1, y1, w, h, self.fill_rgb)
             else:
                 target_img = img[y1 : y1 + h, x1 : x1 + w, :]
                 target_mask = msk[y1 : y1 + h, x1 : x1 + w]
