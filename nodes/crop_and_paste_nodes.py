@@ -109,19 +109,30 @@ def extract_padded(img, msk, x1, y1, w, h, padding_rgb=(0.0, 0.0, 0.0)):
     return out_img, out_msk
 
 
-def pad_to_size(img, msk, OH, OW):
-    """Pad crop to (OH, OW): image edge-replicated right/bottom, mask zero-padded."""
+def pad_img_to_size(img, OH, OW):
+    """Pad image crop to (OH, OW) by edge-replicating right/bottom."""
     h, w = img.shape[0], img.shape[1]
-    if h == OH and w == OW:
-        return img, msk
     out = img
     if w < OW:
         out = torch.cat([out, out[:, -1:, :].repeat(1, OW - w, 1)], dim=1)
     if h < OH:
         out = torch.cat([out, out[-1:, :, :].repeat(OH - h, 1, 1)], dim=0)
+    return out
+
+
+def pad_mask_to_size(msk, OH, OW):
+    """Zero-pad mask to (OH, OW)."""
+    h, w = msk.shape[0], msk.shape[1]
+    if h == OH and w == OW:
+        return msk
     om = torch.zeros(OH, OW, dtype=msk.dtype, device=msk.device)
     om[:h, :w] = msk
-    return out, om
+    return om
+
+
+def pad_to_size(img, msk, OH, OW):
+    """Pad crop to (OH, OW): image edge-replicated right/bottom, mask zero-padded."""
+    return pad_img_to_size(img, OH, OW), pad_mask_to_size(msk, OH, OW)
 
 
 class CNPCrop:
@@ -223,10 +234,11 @@ class CNPCrop:
         edge. chop_invert swaps which side of the line becomes the crop (the line never
         moves). aspect has no effect here; GEOM_DIV trims at the image-edge side only,
         so the mask-side edge stays pixel-exact.
-        Returns ((x1, y1, w, h), chopped_rect): with chop_fill on the box is the whole
-        image and chopped_rect (cx1, cy1, cx2, cy2) marks the cut-away area, which the
-        caller fills with padding_color and marks white in the output mask. Without
-        chop_fill chopped_rect is None."""
+        Returns ((x1, y1, w, h), chopped_rect): chopped_rect (cx1, cy1, cx2, cy2)
+        always marks the cut-away area; with chop_fill on the box is the whole image
+        and the caller fills that area with padding_color and marks it white in the
+        output mask, otherwise the box is the kept side and chopped_rect feeds the
+        full-image cropped_mask output (removed area in original image coords)."""
         x_min, x_max, y_min, y_max, raw_w, raw_h = bbox
         pad_x, pad_y = self._axis_paddings(self._effective_padding(raw_w, raw_h))
         div = self.GEOM_DIV
@@ -278,7 +290,7 @@ class CNPCrop:
             box = (x1, y1, x2 - x1, y2 - y1)
         if self.chop_fill:
             return (0, 0, img_w, img_h), chopped
-        return box, None
+        return box, chopped
 
     def _resolved(self, bbox, img_w, img_h):
         """Dispatch per mode; always returns (box_or_None, chopped_rect_or_None)."""
@@ -467,7 +479,11 @@ class CNPCrop:
 
             x1, y1, w, h = box
 
-            if rect is not None:
+            # chopped_mask: full-image mask of the cut-away area (Chop mode only).
+            # It is the cropped_mask output in plain Chop (original image coords,
+            # never resized); with chop_fill it coincides with the blend mask.
+            chopped_mask = None
+            if rect is not None and self.chop_fill:
                 # chop_fill: keep the full image, paint the chopped area with the
                 # padding color and mark it white in the mask (directly inpaintable)
                 cx1, cy1, cx2, cy2 = rect
@@ -478,11 +494,19 @@ class CNPCrop:
                 target_mask = torch.zeros(img.shape[0], img.shape[1], dtype=msk.dtype, device=msk.device)
                 if cx2 > cx1 and cy2 > cy1:
                     target_mask[cy1:cy2, cx1:cx2] = 1.0
-            elif x1 < 0 or y1 < 0 or x1 + w > img_w or y1 + h > img_h:
-                target_img, target_mask = extract_padded(img, msk, x1, y1, w, h, self.padding_rgb)
+                chopped_mask = target_mask
             else:
-                target_img = img[y1 : y1 + h, x1 : x1 + w, :]
-                target_mask = msk[y1 : y1 + h, x1 : x1 + w]
+                if rect is not None:
+                    # plain Chop: cropped_mask shows the removed area at full size
+                    cx1, cy1, cx2, cy2 = rect
+                    chopped_mask = torch.zeros(img.shape[0], img.shape[1], dtype=msk.dtype, device=msk.device)
+                    if cx2 > cx1 and cy2 > cy1:
+                        chopped_mask[cy1:cy2, cx1:cx2] = 1.0
+                if x1 < 0 or y1 < 0 or x1 + w > img_w or y1 + h > img_h:
+                    target_img, target_mask = extract_padded(img, msk, x1, y1, w, h, self.padding_rgb)
+                else:
+                    target_img = img[y1 : y1 + h, x1 : x1 + w, :]
+                    target_mask = msk[y1 : y1 + h, x1 : x1 + w]
 
             if self.resize_enabled:
                 div = self.resize_div
@@ -519,7 +543,13 @@ class CNPCrop:
                 nw, nh = w, h
 
             result_images.append(target_img)
-            result_masks.append(target_mask)
+            # cropped_mask output: plain Chop emits the full-image removed-area mask
+            # (kept at original dimensions, not resized); everything else emits the
+            # container mask matching the cropped image
+            if chopped_mask is not None and not self.chop_fill:
+                result_masks.append(chopped_mask)
+            else:
+                result_masks.append(target_mask)
             pipe_masks.append(target_mask)
             pipe_data.append([x1, y1, w, h, nw, nh])
 
@@ -528,19 +558,16 @@ class CNPCrop:
         preview_idx = min(max(int(batch_reference), 0), n_images - 1)
         preview_frame = result_images[preview_idx].unsqueeze(0)
 
-        # Uniformize batch output: pad smaller crops (image: edge replicate, mask: zeros)
+        # Uniformize batch output: pad smaller crops (image: edge replicate, mask: zeros).
+        # result_masks and pipe_masks are padded independently - in plain Chop the
+        # cropped_mask output is full-image while the pipe masks stay container-sized.
         sizes = {(t.shape[0], t.shape[1]) for t in result_images}
         if len(sizes) > 1:
             oh = max(s[0] for s in sizes)
             ow = max(s[1] for s in sizes)
-            padded_imgs, padded_masks = [], []
-            for img, msk in zip(result_images, result_masks):
-                pi, pm = pad_to_size(img, msk, oh, ow)
-                padded_imgs.append(pi)
-                padded_masks.append(pm)
-            result_images = padded_imgs
-            result_masks = padded_masks
-            pipe_masks = [m.clone() for m in result_masks]
+            result_images = [pad_img_to_size(img, oh, ow) for img in result_images]
+            result_masks = [pad_mask_to_size(msk, oh, ow) for msk in result_masks]
+            pipe_masks = [pad_mask_to_size(msk, oh, ow) for msk in pipe_masks]
             for row in pipe_data:
                 row.extend([ow - int(row[4]), oh - int(row[5])])  # pad_right, pad_bottom
         else:
