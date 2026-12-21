@@ -221,6 +221,13 @@ class CNPCrop:
             w, h = enforce_aspect(w, h, self.ratio, div)
             x1 = round(bbox_cx - w / 2.0)
             y1 = round(bbox_cy - h / 2.0)
+            # Prefer real image content: shift the aspect box inside the image
+            # whenever the target dimension fits; color fill only remains where
+            # the box itself exceeds the image.
+            if w <= img_w:
+                x1 = max(0, min(x1, img_w - w))
+            if h <= img_h:
+                y1 = max(0, min(y1, img_h - h))
             return x1, y1, w, h
 
         x1 = max(0, min(x1, img_w - w))
@@ -424,6 +431,11 @@ class CNPCrop:
                     if self.ratio is None:
                         x1 = max(0, min(x1, img_w - w))
                         y1 = max(0, min(y1, img_h - h))
+                    else:
+                        if w <= img_w:
+                            x1 = max(0, min(x1, img_w - w))
+                        if h <= img_h:
+                            y1 = max(0, min(y1, img_h - h))
                     boxes.append((x1, y1, w, h))
                     fills.append(None)
 

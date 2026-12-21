@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-cnp-cropchopandpaste"
 description = "Crop, Chop and Paste custom nodes for ComfyUI — cut image batches to mask regions (bbox or edge cut) and paste generated results back with alpha blending"
-version = "0.12.0"
+version = "0.12.1"
 license = {text = "MIT"}
 
 [project.urls]
