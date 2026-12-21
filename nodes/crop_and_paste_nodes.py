@@ -169,8 +169,7 @@ class CNPCrop:
                     {"default": "none"},
                 ),
                 "aspect_custom": ("STRING", {"default": "1:1", "multiline": False}),
-                "padding_color": (["black", "white", "gray", "custom"], {"default": "black"}),
-                "padding_color_custom": ("STRING", {"default": "#000000", "multiline": False}),
+                "fill_color": (["black", "white", "gray"], {"default": "gray"}),
                 "batch_box": (
                     ["per_frame", "union", "reference_fixed", "reference_follow"],
                     {"default": "per_frame"},
@@ -236,7 +235,7 @@ class CNPCrop:
         so the mask-side edge stays pixel-exact.
         Returns ((x1, y1, w, h), chopped_rect): box is always the kept side and
         chopped_rect (cx1, cy1, cx2, cy2) always marks the cut-away area. With
-        chop_fill the caller fills that area with padding_color, marks it white in
+        chop_fill the caller fills that area with fill_color, marks it white in
         the output mask and expands the box to the whole image (the kept side stays
         the resize basis); otherwise the box is the crop and chopped_rect feeds the
         full-image cropped_mask output."""
@@ -298,46 +297,13 @@ class CNPCrop:
         return self._make_box(bbox, img_w, img_h), None
 
     @staticmethod
-    def _parse_padding_color(padding_color, padding_color_custom):
-        """Resolve padding_color/padding_color_custom to (r, g, b) floats in 0-1.
-        padding_color_custom accepts '#RRGGBB', 'RRGGBB', 3-digit hex, or 'r, g, b' (0-255)."""
-        if padding_color == "black":
-            return (0.0, 0.0, 0.0)
-        if padding_color == "white":
-            return (1.0, 1.0, 1.0)
-        if padding_color == "gray":
-            return (0.5, 0.5, 0.5)
-        s = str(padding_color_custom).strip().lstrip("#")
-        if "," in s:
-            parts = [p.strip() for p in s.split(",")]
-            if len(parts) != 3:
-                raise ValueError(
-                    "CNPCrop padding_color_custom: expected '#RRGGBB' or 'r, g, b' (0-255), got %r" % padding_color_custom
-                )
-            try:
-                vals = [int(p) for p in parts]
-            except ValueError:
-                raise ValueError(
-                    "CNPCrop padding_color_custom RGB values must be integers 0-255, got %r" % padding_color_custom
-                )
-            if any(v < 0 or v > 255 for v in vals):
-                raise ValueError(
-                    "CNPCrop padding_color_custom RGB values must be in 0-255, got %r" % padding_color_custom
-                )
-            return (vals[0] / 255.0, vals[1] / 255.0, vals[2] / 255.0)
-        if len(s) == 3:
-            s = "".join(c * 2 for c in s)
-        if len(s) != 6:
-            raise ValueError(
-                "CNPCrop padding_color_custom: expected '#RRGGBB' or 'r, g, b' (0-255), got %r" % padding_color_custom
-            )
-        try:
-            rgb = [int(s[i:i + 2], 16) for i in (0, 2, 4)]
-        except ValueError:
-            raise ValueError(
-                "CNPCrop padding_color_custom: invalid hex color %r (expected '#RRGGBB')" % padding_color_custom
-            )
-        return (rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+    def _fill_rgb(fill_color):
+        """Fill color presets (0-1 rgb) for aspect overflow and chop_fill areas."""
+        return {
+            "black": (0.0, 0.0, 0.0),
+            "white": (1.0, 1.0, 1.0),
+            "gray": (0.5, 0.5, 0.5),
+        }.get(fill_color, (0.5, 0.5, 0.5))
 
     def crop_to_mask(
         self,
@@ -358,8 +324,7 @@ class CNPCrop:
         resize_divisible_by="2",
         aspect="none",
         aspect_custom="1:1",
-        padding_color="black",
-        padding_color_custom="#000000",
+        fill_color="gray",
         batch_box="per_frame",
         batch_reference=0,
     ):
@@ -378,7 +343,7 @@ class CNPCrop:
         self.resize_div = int(resize_divisible_by)
         self.ratio = parse_aspect_ratio(aspect, aspect_custom)
         # Fill color: aspect-overflow area (Crop) and chopped area (Chop + chop_fill)
-        self.padding_rgb = self._parse_padding_color(padding_color, padding_color_custom)
+        self.padding_rgb = self._fill_rgb(fill_color)
 
         if image.dim() == 3:
             image = image.unsqueeze(0)
@@ -462,7 +427,7 @@ class CNPCrop:
                     boxes.append((x1, y1, w, h))
                     fills.append(None)
 
-        result_images, result_masks, pipe_masks, pipe_data = [], [], [], []
+        result_images, result_masks, pipe_masks, full_masks, pipe_data = [], [], [], [], []
 
         for b in range(n_images):
             img, msk = image[b], mask[b]
@@ -474,6 +439,7 @@ class CNPCrop:
                 result_images.append(img)
                 result_masks.append(msk)
                 pipe_masks.append(msk)
+                full_masks.append(torch.ones(img_h, img_w, dtype=torch.float32, device=msk.device))
                 continue
 
             x1, y1, w, h = box
@@ -573,6 +539,7 @@ class CNPCrop:
             else:
                 result_masks.append(target_mask)
             pipe_masks.append(target_mask)
+            full_masks.append(torch.ones(nh, nw, dtype=torch.float32, device=target_mask.device))
             pipe_data.append([x1, y1, w, h, nw, nh])
 
         # preview_frame: crop of the selected batch_reference, before uniformization
@@ -590,6 +557,7 @@ class CNPCrop:
             ow = max(s[1] for s in sizes)
             result_images = [pad_img_to_size(img, oh, ow) for img in result_images]
             pipe_masks = [pad_mask_to_size(msk, oh, ow) for msk in pipe_masks]
+            full_masks = [pad_mask_to_size(msk, oh, ow) for msk in full_masks]
             for row in pipe_data:
                 row.extend([ow - int(row[4]), oh - int(row[5])])  # pad_right, pad_bottom
         else:
@@ -601,10 +569,13 @@ class CNPCrop:
             mow = max(s[1] for s in msizes)
             result_masks = [pad_mask_to_size(msk, moh, mow) for msk in result_masks]
 
+        mode_key = ("chop_fill" if self.chop_fill else "chop") if self.mode == "Chop" else "crop"
         pipe = {
             "metadata": torch.tensor(pipe_data, dtype=torch.float32),
             "original_images": image,
             "masks": torch.stack(pipe_masks),
+            "full_masks": torch.stack(full_masks),
+            "mode": mode_key,
         }
         return (
             torch.stack(result_images, dim=0),
@@ -621,6 +592,7 @@ class CNPPaste:
             "required": {
                 "cropped_image": ("IMAGE",),
                 "pipe": ("PIPE",),
+                "mask_mode": (["auto", "source"], {"default": "auto"}),
                 "mask_grow": ("INT", {"default": 0, "min": -256, "max": 256, "step": 1}),
                 "mask_blur": ("INT", {"default": 0, "min": 0, "max": 256, "step": 1}),
             }
@@ -632,12 +604,16 @@ class CNPPaste:
 
     # Fixed behavior (no widgets): grow on GPU when available, batch mismatch keeps
     # the first min(cropped, pipe) frames, off-size incoming crops are rescaled back.
-    def paste_from_pipe(self, cropped_image, pipe, mask_grow, mask_blur, adjust_device="auto", on_batch_mismatch="use_first", resize_incoming="auto"):
+    def paste_from_pipe(self, cropped_image, pipe, mask_mode="auto", mask_grow=0, mask_blur=0, adjust_device="auto", on_batch_mismatch="use_first", resize_incoming="auto"):
         meta, masks, orig_imgs = (
             pipe["metadata"],
             pipe["masks"],
             pipe["original_images"],
         )
+        # auto: plain Chop replaces the whole cropped area (full mask); Crop and
+        # chop_fill blend with the segmentation/fill mask. "source" forces the latter.
+        if mask_mode == "auto" and pipe.get("mode", "crop") == "chop":
+            masks = pipe.get("full_masks", torch.ones_like(masks))
         if cropped_image.dim() == 3:
             cropped_image = cropped_image.unsqueeze(0)
 
