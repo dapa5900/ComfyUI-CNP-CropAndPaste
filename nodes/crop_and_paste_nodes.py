@@ -125,6 +125,8 @@ def pad_to_size(img, msk, OH, OW):
 
 
 class CNPCrop:
+    GEOM_DIV = 2  # internal rounding for box geometry: all crop dims stay even
+
     @classmethod
     def INPUT_TYPES(cls):
         div_options = ["2", "4", "8", "16", "32", "64"]
@@ -132,31 +134,37 @@ class CNPCrop:
             "required": {
                 "image": ("IMAGE",),
                 "mask": ("MASK",),
-                "padding_mode": (["pixels", "percent"], {"default": "pixels"}),
+                "mode": (["Crop", "Chop"], {"default": "Crop"}),
+                "chop_direction": (["down", "up", "left", "right"], {"default": "down"}),
+                "chop_invert": ("BOOLEAN", {"default": False}),
+                "chop_fill": ("BOOLEAN", {"default": False}),
+                "padding_unit": (["pixels", "percent"], {"default": "pixels"}),
                 "padding_pixels": ("INT", {"default": 0, "min": 0, "max": 1024, "step": 1}),
                 "padding_percent": ("INT", {"default": 0, "min": 0, "max": 100, "step": 1}),
                 "padding_direction": (["both", "x_only", "y_only"], {"default": "both"}),
-                "resize_enabled": ("BOOLEAN", {"default": True}),
-                "longer_side": (
+                "resize": ("BOOLEAN", {"default": False}),
+                "resize_mode": (["longer_side", "megapixels"], {"default": "longer_side"}),
+                "resize_longer_side": (
                     "INT",
                     {"default": 1024, "min": 256, "max": 4096, "step": 2},
                 ),
-                "divisible_by": (div_options, {"default": "2"}),
-                "crop_mode": (["Crop", "Chop"], {"default": "Crop"}),
-                "cut_side": (["down", "up", "left", "right"], {"default": "down"}),
-                "invert_cut": ("BOOLEAN", {"default": False}),
-                "batch_box": (
-                    ["per_frame", "union", "reference_fixed", "reference_follow"],
-                    {"default": "per_frame"},
+                "resize_megapixels": (
+                    "FLOAT",
+                    {"default": 1.0, "min": 0.25, "max": 16.0, "step": 0.05},
                 ),
-                "reference_frame": ("INT", {"default": 0, "min": 0, "max": 1024, "step": 1}),
-                "aspect_mode": (
+                "resize_divisible_by": (div_options, {"default": "2"}),
+                "aspect": (
                     ["none", "1:1", "custom"],
                     {"default": "none"},
                 ),
                 "aspect_custom": ("STRING", {"default": "1:1", "multiline": False}),
                 "padding_color": (["black", "white", "gray", "custom"], {"default": "black"}),
                 "padding_color_custom": ("STRING", {"default": "#000000", "multiline": False}),
+                "batch_box": (
+                    ["per_frame", "union", "reference_fixed", "reference_follow"],
+                    {"default": "per_frame"},
+                ),
+                "batch_reference": ("INT", {"default": 0, "min": 0, "max": 1024, "step": 1}),
             }
         }
 
@@ -165,18 +173,22 @@ class CNPCrop:
     FUNCTION = "crop_to_mask"
     CATEGORY = "Crop And Paste"
 
+    def _effective_padding(self, raw_w, raw_h):
+        if self.padding_unit == "percent":
+            bbox_diag = math.sqrt(raw_w**2 + raw_h**2)
+            return round(bbox_diag * self.padding_percent / 100.0)
+        return self.padding_pixels
+
+    def _axis_paddings(self, effective_padding):
+        pad_x = 0 if self.padding_direction == "y_only" else effective_padding
+        pad_y = 0 if self.padding_direction == "x_only" else effective_padding
+        return pad_x, pad_y
+
     def _make_box(self, bbox, img_w, img_h):
         """Padding + divisible-by centering for one raw bbox. Returns (x1, y1, w, h).
         With aspect set the box may overflow image bounds (filled at extraction)."""
         x_min, x_max, y_min, y_max, raw_w, raw_h = bbox
-        if self.padding_mode == "percent":
-            bbox_diag = math.sqrt(raw_w**2 + raw_h**2)
-            effective_padding = round(bbox_diag * self.padding_percent / 100.0)
-        else:
-            effective_padding = self.padding_pixels
-        # padding_direction: apply the padding on one axis only (both = legacy)
-        pad_x = 0 if self.padding_direction == "y_only" else effective_padding
-        pad_y = 0 if self.padding_direction == "x_only" else effective_padding
+        pad_x, pad_y = self._axis_paddings(self._effective_padding(raw_w, raw_h))
 
         x1, y1 = max(0, x_min - pad_x), max(0, y_min - pad_y)
         x2, y2 = min(img_w, x_max + pad_x + 1), min(img_h, y_max + pad_y + 1)
@@ -185,8 +197,9 @@ class CNPCrop:
         bbox_cx = (x_min + x_max) / 2.0
         bbox_cy = (y_min + y_max) / 2.0
 
-        hw = max(self.div_factor, round((w_base / 2.0) / self.div_factor) * self.div_factor)
-        hh = max(self.div_factor, round((h_base / 2.0) / self.div_factor) * self.div_factor)
+        div = self.GEOM_DIV
+        hw = max(div, round((w_base / 2.0) / div) * div)
+        hh = max(div, round((h_base / 2.0) / div) * div)
 
         w = 2 * hw
         h = 2 * hh
@@ -195,7 +208,7 @@ class CNPCrop:
         y1 = round(bbox_cy - hh)
 
         if self.ratio is not None:
-            w, h = enforce_aspect(w, h, self.ratio, self.div_factor)
+            w, h = enforce_aspect(w, h, self.ratio, div)
             x1 = round(bbox_cx - w / 2.0)
             y1 = round(bbox_cy - h / 2.0)
             return x1, y1, w, h
@@ -205,64 +218,73 @@ class CNPCrop:
         return x1, y1, w, h
 
     def _chop_box(self, bbox, img_w, img_h):
-        """Chop mode: one cut line at the mask edge facing cut_side (extended past the
-        edge by the padding), crop box spans from that line to the opposite image edge.
-        invert_cut swaps which side of the line becomes the crop. aspect_mode is ignored;
-        divisible_by trims at the image-edge side so the mask-side edge stays exact.
-        Returns (x1, y1, w, h), always within the image."""
+        """Chop mode: one cut line at the mask edge facing chop_direction (extended past
+        the edge by the padding); the crop spans from that line to the opposite image
+        edge. chop_invert swaps which side of the line becomes the crop (the line never
+        moves). aspect has no effect here; GEOM_DIV trims at the image-edge side only,
+        so the mask-side edge stays pixel-exact.
+        Returns ((x1, y1, w, h), chopped_rect): with chop_fill on the box is the whole
+        image and chopped_rect (cx1, cy1, cx2, cy2) marks the cut-away area, which the
+        caller fills with padding_color and marks white in the output mask. Without
+        chop_fill chopped_rect is None."""
         x_min, x_max, y_min, y_max, raw_w, raw_h = bbox
-        if self.padding_mode == "percent":
-            bbox_diag = math.sqrt(raw_w**2 + raw_h**2)
-            effective_padding = round(bbox_diag * self.padding_percent / 100.0)
-        else:
-            effective_padding = self.padding_pixels
-        pad_x = 0 if self.padding_direction == "y_only" else effective_padding
-        pad_y = 0 if self.padding_direction == "x_only" else effective_padding
-
-        # Cut line, extended past the mask edge by padding toward the cut-away side
-        if self.cut_side == "down":
-            line = min(img_h, y_max + pad_y + 1)
-        elif self.cut_side == "up":
-            line = max(0, y_min - pad_y)
-        elif self.cut_side == "left":
-            line = max(0, x_min - pad_x)
-        else:  # right
-            line = min(img_w, x_max + pad_x + 1)
-
-        div = self.div_factor
-        if self.cut_side in ("down", "up"):
-            # Full width; keep above/below the line (invert swaps the side)
-            keep_above = (self.cut_side == "down") != self.invert_cut
-            y1, y2 = (0, line) if keep_above else (line, img_h)
+        pad_x, pad_y = self._axis_paddings(self._effective_padding(raw_w, raw_h))
+        div = self.GEOM_DIV
+        if self.chop_direction in ("down", "up"):
+            if self.chop_direction == "down":
+                line = min(img_h, y_max + pad_y + 1)
+                keep_above = not self.chop_invert
+            else:
+                line = max(0, y_min - pad_y)
+                keep_above = bool(self.chop_invert)
             x1, x2 = 0, img_w
             if x2 - x1 >= 2 * div and (x2 - x1) % div:
-                x2 -= (x2 - x1) % div  # trim at image edge, both x sides are image edges
-            h = y2 - y1
-            if h >= 2 * div and h % div:
-                if keep_above:
-                    y1 += h % div      # trim at the image-edge side (top)
-                else:
-                    y2 -= h % div      # trim at the image-edge side (bottom)
-            return x1, y1, x2 - x1, y2 - y1
+                x2 -= (x2 - x1) % div
+            if keep_above:
+                y1, y2 = 0, line
+                h = y2 - y1
+                if h >= 2 * div and h % div:
+                    y1 += h % div
+                chopped = (0, line, img_w, img_h)
+            else:
+                y1, y2 = line, img_h
+                h = y2 - y1
+                if h >= 2 * div and h % div:
+                    y2 -= h % div
+                chopped = (0, 0, img_w, line)
+            box = (x1, y1, x2 - x1, y2 - y1)
         else:
-            keep_left = (self.cut_side == "right") != self.invert_cut
-            x1, x2 = (0, line) if keep_left else (line, img_w)
+            if self.chop_direction == "right":
+                line = min(img_w, x_max + pad_x + 1)
+                keep_left = not self.chop_invert
+            else:
+                line = max(0, x_min - pad_x)
+                keep_left = bool(self.chop_invert)
             y1, y2 = 0, img_h
             if y2 - y1 >= 2 * div and (y2 - y1) % div:
-                y2 -= (y2 - y1) % div  # trim at image edge, both y sides are image edges
-            w = x2 - x1
-            if w >= 2 * div and w % div:
-                if keep_left:
-                    x1 += w % div      # trim at the image-edge side (left)
-                else:
-                    x2 -= w % div      # trim at the image-edge side (right)
-            return x1, y1, x2 - x1, y2 - y1
+                y2 -= (y2 - y1) % div
+            if keep_left:
+                x1, x2 = 0, line
+                w = x2 - x1
+                if w >= 2 * div and w % div:
+                    x1 += w % div
+                chopped = (line, 0, img_w, img_h)
+            else:
+                x1, x2 = line, img_w
+                w = x2 - x1
+                if w >= 2 * div and w % div:
+                    x2 -= w % div
+                chopped = (0, 0, line, img_h)
+            box = (x1, y1, x2 - x1, y2 - y1)
+        if self.chop_fill:
+            return (0, 0, img_w, img_h), chopped
+        return box, None
 
-    def _box(self, bbox, img_w, img_h):
-        """Dispatch box builder per crop_mode."""
-        if self.crop_mode == "Chop":
+    def _resolved(self, bbox, img_w, img_h):
+        """Dispatch per mode; always returns (box_or_None, chopped_rect_or_None)."""
+        if self.mode == "Chop":
             return self._chop_box(bbox, img_w, img_h)
-        return self._make_box(bbox, img_w, img_h)
+        return self._make_box(bbox, img_w, img_h), None
 
     @staticmethod
     def _parse_padding_color(padding_color, padding_color_custom):
@@ -310,35 +332,42 @@ class CNPCrop:
         self,
         image,
         mask,
-        padding_mode,
-        padding_pixels,
-        padding_percent,
-        resize_enabled,
-        longer_side,
-        divisible_by,
-        batch_box,
-        reference_frame,
-        aspect_mode,
-        aspect_custom,
+        mode="Crop",
+        chop_direction="down",
+        chop_invert=False,
+        chop_fill=False,
+        padding_unit="pixels",
+        padding_pixels=0,
+        padding_percent=0,
         padding_direction="both",
+        resize=False,
+        resize_mode="longer_side",
+        resize_longer_side=1024,
+        resize_megapixels=1.0,
+        resize_divisible_by="2",
+        aspect="none",
+        aspect_custom="1:1",
         padding_color="black",
         padding_color_custom="#000000",
-        crop_mode="Crop",
-        cut_side="down",
-        invert_cut=False,
+        batch_box="per_frame",
+        batch_reference=0,
     ):
-        self.div_factor = int(divisible_by)
-        self.padding_mode = padding_mode
+        self.mode = mode
+        self.chop_direction = chop_direction
+        self.chop_invert = bool(chop_invert)
+        self.chop_fill = bool(chop_fill)
+        self.padding_unit = padding_unit
         self.padding_pixels = padding_pixels
         self.padding_percent = padding_percent
         self.padding_direction = padding_direction
-        self.ratio = parse_aspect_ratio(aspect_mode, aspect_custom)
-        self.crop_mode = crop_mode
-        self.cut_side = cut_side
-        self.invert_cut = bool(invert_cut)
-        # Fill color for aspect-overflow area outside the image (mask stays 0 there)
+        self.resize_enabled = bool(resize)
+        self.resize_mode = resize_mode
+        self.resize_longer_side = int(resize_longer_side)
+        self.resize_megapixels = float(resize_megapixels)
+        self.resize_div = int(resize_divisible_by)
+        self.ratio = parse_aspect_ratio(aspect, aspect_custom)
+        # Fill color: aspect-overflow area (Crop) and chopped area (Chop + chop_fill)
         self.padding_rgb = self._parse_padding_color(padding_color, padding_color_custom)
-        div_factor = self.div_factor
 
         if image.dim() == 3:
             image = image.unsqueeze(0)
@@ -370,41 +399,47 @@ class CNPCrop:
 
         bboxes = [find_bbox(mask[b]) for b in range(n_images)]
 
-        # Resolve crop box per frame
-        boxes = []
+        # Resolve crop box per frame (plus chopped rect for chop_fill)
+        boxes, fills = [], []
         if batch_box == "per_frame":
-            fallback_box = None
+            fallback = None
             ub = union_bbox(bboxes)
             if ub is not None:
-                fallback_box = self._box(ub, img_w, img_h)
+                fallback = self._resolved(ub, img_w, img_h)
             for bb in bboxes:
                 if bb[0] is None:
                     # Empty mask: legacy full-image passthrough for single images,
                     # union box of the batch otherwise (keeps batch sizes bounded)
-                    boxes.append(fallback_box if (n_images > 1 and fallback_box is not None) else None)
+                    fb = fallback if (n_images > 1 and fallback is not None) else None
+                    boxes.append(fb[0] if fb is not None else None)
+                    fills.append(fb[1] if fb is not None else None)
                 else:
-                    boxes.append(self._box(bb, img_w, img_h))
+                    box, rect = self._resolved(bb, img_w, img_h)
+                    boxes.append(box)
+                    fills.append(rect)
         elif batch_box == "union":
             ub = union_bbox(bboxes)
             if ub is None:
-                boxes = [None] * n_images
+                boxes, fills = [None] * n_images, [None] * n_images
             else:
-                boxes = [self._box(ub, img_w, img_h)] * n_images
+                box, rect = self._resolved(ub, img_w, img_h)
+                boxes, fills = [box] * n_images, [rect] * n_images
         else:  # reference_fixed / reference_follow
-            ref = int(reference_frame)
+            ref = int(batch_reference)
             if not (0 <= ref < n_images):
-                raise ValueError(f"CNPCrop: reference_frame {ref} out of range (batch has {n_images} items)")
+                raise ValueError(f"CNPCrop: batch_reference {ref} out of range (batch has {n_images} items)")
             if bboxes[ref][0] is None:
-                raise ValueError(f"CNPCrop: mask of reference_frame {ref} is empty")
-            fixed_box = self._box(bboxes[ref], img_w, img_h)
-            if batch_box == "reference_fixed" or self.crop_mode == "Chop":
+                raise ValueError(f"CNPCrop: mask of batch_reference {ref} is empty")
+            fixed_box, fixed_rect = self._resolved(bboxes[ref], img_w, img_h)
+            if batch_box == "reference_fixed" or self.mode == "Chop":
                 # Chop boxes are anchored to image edges, re-centering has no meaning
-                boxes = [fixed_box] * n_images
+                boxes, fills = [fixed_box] * n_images, [fixed_rect] * n_images
             else:
                 _, _, w, h = fixed_box
                 for bb in bboxes:
                     if bb[0] is None:
                         boxes.append(fixed_box)
+                        fills.append(None)
                         continue
                     cx = (bb[0] + bb[1]) / 2.0
                     cy = (bb[2] + bb[3]) / 2.0
@@ -414,12 +449,14 @@ class CNPCrop:
                         x1 = max(0, min(x1, img_w - w))
                         y1 = max(0, min(y1, img_h - h))
                     boxes.append((x1, y1, w, h))
+                    fills.append(None)
 
         result_images, result_masks, pipe_masks, pipe_data = [], [], [], []
 
         for b in range(n_images):
             img, msk = image[b], mask[b]
             box = boxes[b]
+            rect = fills[b]
 
             if box is None:
                 pipe_data.append([0, 0, img_w, img_h, img_w, img_h])
@@ -430,20 +467,36 @@ class CNPCrop:
 
             x1, y1, w, h = box
 
-            if x1 < 0 or y1 < 0 or x1 + w > img_w or y1 + h > img_h:
+            if rect is not None:
+                # chop_fill: keep the full image, paint the chopped area with the
+                # padding color and mark it white in the mask (directly inpaintable)
+                cx1, cy1, cx2, cy2 = rect
+                target_img = img.clone()
+                if cx2 > cx1 and cy2 > cy1:
+                    fill = torch.tensor(list(self.padding_rgb), dtype=img.dtype, device=img.device)
+                    target_img[cy1:cy2, cx1:cx2] = fill
+                target_mask = torch.zeros(img.shape[0], img.shape[1], dtype=msk.dtype, device=msk.device)
+                if cx2 > cx1 and cy2 > cy1:
+                    target_mask[cy1:cy2, cx1:cx2] = 1.0
+            elif x1 < 0 or y1 < 0 or x1 + w > img_w or y1 + h > img_h:
                 target_img, target_mask = extract_padded(img, msk, x1, y1, w, h, self.padding_rgb)
             else:
                 target_img = img[y1 : y1 + h, x1 : x1 + w, :]
                 target_mask = msk[y1 : y1 + h, x1 : x1 + w]
 
-            if resize_enabled:
+            if self.resize_enabled:
+                div = self.resize_div
+                if self.resize_mode == "megapixels":
+                    mp = max(self.resize_megapixels, 0.01)
+                    scale = math.sqrt(mp * 1e6 / float(max(1, w * h)))
+                else:
+                    scale = self.resize_longer_side / float(max(w, h))
                 pil_img = Image.fromarray(
                     (target_img.cpu().numpy() * 255).astype(np.uint8), mode="RGB"
                 )
-                scale = longer_side / max(w, h)
                 nw, nh = (
-                    max(div_factor, round((w * scale) / div_factor) * div_factor),
-                    max(div_factor, round((h * scale) / div_factor) * div_factor),
+                    max(div, round((w * scale) / div) * div),
+                    max(div, round((h * scale) / div) * div),
                 )
                 target_img = (
                     torch.tensor(
@@ -461,36 +514,18 @@ class CNPCrop:
                     .squeeze(0)
                 )
             else:
-                nw, nh = (
-                    max(div_factor, round(w / div_factor) * div_factor),
-                    max(div_factor, round(h / div_factor) * div_factor),
-                )
-                target_img = (
-                    torch.nn.functional.interpolate(
-                        target_img.permute(2, 0, 1).unsqueeze(0),
-                        size=(nh, nw),
-                        mode="bilinear",
-                    )
-                    .squeeze(0)
-                    .permute(1, 2, 0)
-                )
-                mask_4d = target_mask.unsqueeze(0).unsqueeze(0)
-                target_mask = (
-                    torch.nn.functional.interpolate(
-                        mask_4d, size=(nh, nw), mode="nearest"
-                    )
-                    .squeeze(0)
-                    .squeeze(0)
-                )
+                # No resize: the box geometry is already GEOM_DIV-rounded, so the
+                # crop passes through pixel-exact.
+                nw, nh = w, h
 
             result_images.append(target_img)
             result_masks.append(target_mask)
             pipe_masks.append(target_mask)
             pipe_data.append([x1, y1, w, h, nw, nh])
 
-        # preview_frame: crop of the selected reference_frame, before uniformization
+        # preview_frame: crop of the selected batch_reference, before uniformization
         # padding; index clamped so the slider doubles as a frame picker in any mode
-        preview_idx = min(max(int(reference_frame), 0), n_images - 1)
+        preview_idx = min(max(int(batch_reference), 0), n_images - 1)
         preview_frame = result_images[preview_idx].unsqueeze(0)
 
         # Uniformize batch output: pad smaller crops (image: edge replicate, mask: zeros)

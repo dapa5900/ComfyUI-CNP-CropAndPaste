@@ -10,7 +10,7 @@ Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` 
   - `nw, nh` = actual crop output size per batch item **before** batch uniformization padding; `pad_right, pad_bottom` record how much uniformization padding was appended. CNPPaste always trims that padding exactly and rescales any off-size incoming crop (e.g. nano-Banana "2K" ≈ 2600 px, upscalers) back to `(nw, nh)` before the `(w, h)` resize.
   - `x, y` may be **negative or extend beyond the image** (aspect-mode overflow); CNPPaste clips the paste rect to canvas bounds.
   - Batch output is uniformized: smaller crops are edge-replicated (image) / zero-padded (mask) to batch max size — see `pad_to_size`.
-- **Output slot order matters**: `RETURN_TYPES = ("IMAGE", "MASK", "PIPE", "IMAGE")`, names `(cropped_image, cropped_mask, pipe, preview_frame)`. ComfyUI links address outputs by slot index — never insert before the existing three. `preview_frame` = crop of frame `reference_frame` (index clamped to batch), captured **before** uniformization padding; it doubles as a frame picker in any box mode.
+- **Output slot order matters**: `RETURN_TYPES = ("IMAGE", "MASK", "PIPE", "IMAGE")`, names `(cropped_image, cropped_mask, pipe, preview_frame)`. ComfyUI links address outputs by slot index — never insert before the existing three. `preview_frame` = crop of frame `batch_reference` (index clamped to batch), captured **before** uniformization padding; it doubles as a frame picker in any box mode.
 - **CNPPaste blend**: `crop_img * mask_exp + canvas * (1.0 - mask_exp)` where `mask_exp = mask.unsqueeze(-1).expand(-1, -1, 3)`.
 - **Empty mask**: CNPCrop passes full image/mask through with metadata `[0, 0, W, H, W, H]` for single images; in multi-item batches an empty-mask frame uses the batch **union box** instead (keeps batch sizes bounded). In CNPPaste the all-zero mask makes the blend a no-op — there is **no** early continue there.
 - **CNPPaste always resizes** `cropped_image` back to the original padded crop box `(w, h)` with LANCZOS (output may be any size), re-interpolates the mask to the actual resized shape, and slices channels to `:3` **before** the PIL conversion (`Image.fromarray(mode="RGB")` raises on 4-channel data).
@@ -21,8 +21,8 @@ Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` 
 
 - `per_frame` (default): each frame's own mask bbox → own box (legacy behavior).
 - `union`: one fixed box (size and position) covering all frames' mask bboxes.
-- `reference_fixed` / `reference_follow`: box from mask of frame `reference_frame` (0-based; empty reference mask → `ValueError`). `_fixed` keeps position, `_follow` re-centers the fixed-size box on each frame's mask center (clamped to image unless aspect mode allows overflow).
-- Aspect ratio (`aspect_mode` + `aspect_custom` "W:H"): dropdown is `["none", "1:1", "custom"]`, but `parse_aspect_ratio` still accepts legacy saved values (`"square"`, `"4:3"`, `"16:9"`, …). `enforce_aspect` grows the box to the target ratio (dims rounded **up** to div_factor, original box always contained). Then overflow beyond the image is allowed; the area is filled with mask 0 and the color from `padding_color` (`black` default / `white` / `gray`=0.5 / `custom`) resolved by `_parse_padding_color` into `self.padding_rgb` — `custom` accepts `#RGB`, `#RRGGBB`, `RRGGBB` or `r, g, b` (0–255); invalid → `ValueError`. `extract_padded(img, msk, x1, y1, w, h, padding_rgb)` fills the image side; mask stays 0 so paste is unaffected. Default `black` is bit-identical to legacy. With `aspect_mode="none"` the legacy clamp-to-bounds path is bit-identical.
+- `reference_fixed` / `reference_follow`: box from mask of frame `batch_reference` (0-based; empty reference mask → `ValueError`). `_fixed` keeps position, `_follow` re-centers the fixed-size box on each frame's mask center (clamped to image unless aspect mode allows overflow).
+- Aspect ratio (`aspect` + `aspect_custom` "W:H", Crop mode only): dropdown is `["none", "1:1", "custom"]`, but `parse_aspect_ratio` still accepts legacy saved values (`"square"`, `"4:3"`, `"16:9"`, …). `enforce_aspect` grows the box to the target ratio (dims rounded **up** to GEOM_DIV, original box always contained). Then overflow beyond the image is allowed; the area is filled with mask 0 and the color from `padding_color` (`black` default / `white` / `gray`=0.5 / `custom`) resolved by `_parse_padding_color` into `self.padding_rgb` — `custom` accepts `#RGB`, `#RRGGBB`, `RRGGBB` or `r, g, b` (0–255); invalid → `ValueError`. `extract_padded(img, msk, x1, y1, w, h, padding_rgb)` fills the image side; mask stays 0 so paste is unaffected. Default `black` is bit-identical to legacy. With `aspect="none"` the legacy clamp-to-bounds path is bit-identical.
 
 ## CNPPaste mask adjustment (`adjust_mask` helper)
 
@@ -43,17 +43,20 @@ Two nodes: `CNPCrop` (crops image to mask bbox + pipes metadata) and `CNPPaste` 
 
 Always unsqueeze batch dim for uniform handling. Use `.permute(2,0,1)` for CHW conversion (no-resize path only).
 
-## Padding modes
+## Padding and modes
 
-- `padding_mode` dropdown: `"pixels"` (INT 0–1024) or `"percent"` (INT 0–100). Both INT widgets always present but only the active one is consumed.
-- `padding_direction` dropdown: `"both"` (default, legacy), `"x_only"`, `"y_only"` — `_make_box` computes `effective_padding` once, then applies it as `pad_x`/`pad_y` (0 on the skipped axis). Percent diagonal is still computed from the raw/union/reference bbox regardless of direction. divisible-by centering and aspect enforcement run afterwards as usual.
-- `crop_mode` dropdown `["Crop","Chop"]` (default `Crop`, all legacy behavior). In **Chop** (`_chop_box`): a single cut line at the mask bbox edge facing `cut_side` (`down`/`up`/`left`/`right`, default `down`), extended past the edge by the effective padding (`down`: `line = y_max + pad_y + 1`, `up`: `y_min - pad_y`, `left`: `x_min - pad_x`, `right`: `x_max + pad_x + 1`, clamped to image). The crop box spans from that line to the **opposite image edge**; `invert_cut` (bool) swaps which side of the line becomes the crop — the line never moves. Side table: `down` normal → crop above, invert → below; `up` normal → below, invert → above; `left` normal → right, invert → left; `right` normal → left, invert → right. `aspect_mode`/padding_color are ignored in Chop; boxes are always inside the image (no `extract_padded`). `divisible_by` trims at the image-edge side only (mask-side edge stays exact), skipped when size < 2·div. `cropped_mask` = mask ∩ box → positive in the chopped region, black elsewhere (inpaint/outpaint-ready). `reference_follow` behaves like `reference_fixed` in Chop (edge-anchored boxes cannot re-center). Empty-mask passthrough unchanged.
+- `mode` dropdown `["Crop","Chop"]` — the **first widget** after image/mask. All crop-specific families are grouped by prefix (`chop_*`, `padding_*`, `resize_*`, `aspect*`, `batch_*`); `web/cnp_visibility.js` hides irrelevant widgets per current setting (cosmetic only — hidden widgets keep their values; without the JS everything stays visible).
+- `padding_unit` dropdown: `"pixels"` (INT 0–1024) or `"percent"` (INT 0–100). Both INT widgets always present but only the active one is consumed.
+- `padding_direction` dropdown: `"both"` (default, legacy), `"x_only"`, `"y_only"` — `_effective_padding` + `_axis_paddings` compute it once, then apply as `pad_x`/`pad_y` (0 on the skipped axis). Percent diagonal is still computed from the raw/union/reference bbox regardless of direction.
 - Percent mode computes `round(bbox_diag * padding_percent / 100.0)` where `bbox_diag = sqrt(w² + h²)` (of the raw/union/reference bbox, before padding).
+- **Chop** (`_chop_box`, only when `mode="Chop"`): a single cut line at the mask bbox edge facing `chop_direction` (`down`/`up`/`left`/`right`, default `down`), extended past the edge by the effective padding (`down`: `line = y_max + pad_y + 1`, `up`: `y_min - pad_y`, `left`: `x_min - pad_x`, `right`: `x_max + pad_x + 1`, clamped to image). The crop box spans from that line to the **opposite image edge**; `chop_invert` (bool) swaps which side of the line becomes the crop — the line never moves. Side table: `down` normal → crop above, invert → below; `up` normal → below, invert → above; `left` normal → right, invert → left; `right` normal → left, invert → right. `aspect` is ignored in Chop; boxes are always inside the image (no `extract_padded`). `reference_follow` behaves like `reference_fixed` in Chop (edge-anchored boxes cannot re-center). Empty-mask passthrough unchanged.
+- **`chop_fill`** (bool, Chop only): `_chop_box` returns the whole-image box plus a `chopped_rect`; the main loop clones the frame, paints the rect with `self.padding_rgb` (the same `padding_color*` widgets) and sets `target_mask = 1` inside the rect (0 elsewhere, including the masked object on the kept side). Output keeps full image size; the pipe/paste path needs no changes (box = full image, blend mask = fill rect).
 
-## Divisible_by centering
+## GEOM_DIV and resize
 
-- `divisible_by` is a **string dropdown** (choices `"2","4","8","16","32","64"`), cast to int at runtime.
-- Crop box is centered on mask bbox center. Half-extent from center is **rounded to nearest div_factor** (not ceil), then doubled: `hw = max(div_factor, round(half_w / div_factor) * div_factor)`, `w = 2 * hw`. Clamp to image bounds after centering (only when `aspect_mode="none"`).
+- `CNPCrop.GEOM_DIV = 2` is the **internal, non-configurable** geometry rounding: bbox centering (`hw = max(2, round(half_w/2)*2)`), `enforce_aspect` and chop trimming all use it, so crop box dims are always even. With `resize` off the crop passes through pixel-exact (no interpolation at all).
+- `resize` (BOOLEAN, default False). When on: `resize_mode` `["longer_side","megapixels"]`; `longer_side`: `scale = resize_longer_side / max(w,h)`; `megapixels`: `scale = sqrt(resize_megapixels·1e6 / (w·h))` (area target, aspect kept; `resize_megapixels` FLOAT 0.25–16 default 1.0, backend floors at 0.01). Then `nw/nh = max(div, round(dim·scale/div)*div)` with `div = int(resize_divisible_by)` (string dropdown `"2".."64"`, only consumed in the resize path).
+- Clamp to image bounds after centering only when `aspect="none"`.
 
 ## Mask interpolation
 
@@ -61,7 +64,7 @@ Always unsqueeze batch dim for uniform handling. Use `.permute(2,0,1)` for CHW c
 
 ## Image resize quality
 
-Use `PIL.Image.Resampling.LANCZOS` when `resize_enabled=True`. Convert via `(tensor * 255).astype(np.uint8)` → PIL → `np.array(...) / 255.0` → tensor.
+Use `PIL.Image.Resampling.LANCZOS` when `resize=True`. Convert via `(tensor * 255).astype(np.uint8)` → PIL → `np.array(...) / 255.0` → tensor.
 
 ## Commands
 
@@ -79,4 +82,4 @@ python -m py_compile __init__.py
 
 ## Web assets
 
-`WEB_DIRECTORY = "./web"` in `__init__.py` tells ComfyUI to serve a `web/` directory. The additional `PromptServer.instance` route is a fallback for older ComfyUI versions. `web/` directory does not currently exist — optional.
+`WEB_DIRECTORY = "./web"` in `__init__.py` tells ComfyUI to serve the `web/` directory; the additional `PromptServer.instance` route is a fallback for older ComfyUI versions. `web/cnp_visibility.js` is a frontend extension (`app.registerExtension`, `nodeCreated` hook) that hides non-applicable CNPCrop widgets via `widget.options.hide` and re-evaluates on `onWidgetChanged`. It is purely cosmetic — never rely on it for behavior; the Python side ignores irrelevant widgets by design.
