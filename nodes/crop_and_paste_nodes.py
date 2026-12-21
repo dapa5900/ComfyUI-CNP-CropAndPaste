@@ -234,11 +234,12 @@ class CNPCrop:
         edge. chop_invert swaps which side of the line becomes the crop (the line never
         moves). aspect has no effect here; GEOM_DIV trims at the image-edge side only,
         so the mask-side edge stays pixel-exact.
-        Returns ((x1, y1, w, h), chopped_rect): chopped_rect (cx1, cy1, cx2, cy2)
-        always marks the cut-away area; with chop_fill on the box is the whole image
-        and the caller fills that area with padding_color and marks it white in the
-        output mask, otherwise the box is the kept side and chopped_rect feeds the
-        full-image cropped_mask output (removed area in original image coords)."""
+        Returns ((x1, y1, w, h), chopped_rect): box is always the kept side and
+        chopped_rect (cx1, cy1, cx2, cy2) always marks the cut-away area. With
+        chop_fill the caller fills that area with padding_color, marks it white in
+        the output mask and expands the box to the whole image (the kept side stays
+        the resize basis); otherwise the box is the crop and chopped_rect feeds the
+        full-image cropped_mask output."""
         x_min, x_max, y_min, y_max, raw_w, raw_h = bbox
         pad_x, pad_y = self._axis_paddings(self._effective_padding(raw_w, raw_h))
         div = self.GEOM_DIV
@@ -288,8 +289,6 @@ class CNPCrop:
                     x2 -= w % div
                 chopped = (0, 0, line, img_h)
             box = (x1, y1, x2 - x1, y2 - y1)
-        if self.chop_fill:
-            return (0, 0, img_w, img_h), chopped
         return box, chopped
 
     def _resolved(self, bbox, img_w, img_h):
@@ -480,12 +479,16 @@ class CNPCrop:
             x1, y1, w, h = box
 
             # chopped_mask: full-image mask of the cut-away area (Chop mode only).
-            # It is the cropped_mask output in plain Chop (original image coords,
-            # never resized); with chop_fill it coincides with the blend mask.
+            # It is the cropped_mask output in plain Chop (scaled with the same
+            # factor as the crop when resize is on); with chop_fill it coincides
+            # with the blend mask.
             chopped_mask = None
             if rect is not None and self.chop_fill:
                 # chop_fill: keep the full image, paint the chopped area with the
-                # padding color and mark it white in the mask (directly inpaintable)
+                # padding color and mark it white in the mask (directly inpaintable).
+                # The kept side stays the resize basis so the filled output shares
+                # the exact scale of the plain-Chop crop.
+                keep_w, keep_h = w, h
                 cx1, cy1, cx2, cy2 = rect
                 target_img = img.clone()
                 if cx2 > cx1 and cy2 > cy1:
@@ -495,7 +498,9 @@ class CNPCrop:
                 if cx2 > cx1 and cy2 > cy1:
                     target_mask[cy1:cy2, cx1:cx2] = 1.0
                 chopped_mask = target_mask
+                x1, y1, w, h = 0, 0, img_w, img_h
             else:
+                keep_w, keep_h = w, h
                 if rect is not None:
                     # plain Chop: cropped_mask shows the removed area at full size
                     cx1, cy1, cx2, cy2 = rect
@@ -510,11 +515,13 @@ class CNPCrop:
 
             if self.resize_enabled:
                 div = self.resize_div
+                # resize basis is always the kept region (crop box, or the chop's
+                # kept side even with chop_fill)
                 if self.resize_mode == "megapixels":
                     mp = max(self.resize_megapixels, 0.01)
-                    scale = math.sqrt(mp * 1e6 / float(max(1, w * h)))
+                    scale = math.sqrt(mp * 1e6 / float(max(1, keep_w * keep_h)))
                 else:
-                    scale = self.resize_longer_side / float(max(w, h))
+                    scale = self.resize_longer_side / float(max(keep_w, keep_h))
                 pil_img = Image.fromarray(
                     (target_img.cpu().numpy() * 255).astype(np.uint8), mode="RGB"
                 )
@@ -537,6 +544,21 @@ class CNPCrop:
                     .squeeze(0)
                     .squeeze(0)
                 )
+                if chopped_mask is not None and not self.chop_fill:
+                    # plain Chop removed-area mask follows the same scale so image
+                    # and mask stay in one coordinate system
+                    chopped_mask = (
+                        torch.nn.functional.interpolate(
+                            chopped_mask.unsqueeze(0).unsqueeze(0),
+                            size=(
+                                max(div, round((img_h * scale) / div) * div),
+                                max(div, round((img_w * scale) / div) * div),
+                            ),
+                            mode="nearest",
+                        )
+                        .squeeze(0)
+                        .squeeze(0)
+                    )
             else:
                 # No resize: the box geometry is already GEOM_DIV-rounded, so the
                 # crop passes through pixel-exact.
@@ -558,21 +580,26 @@ class CNPCrop:
         preview_idx = min(max(int(batch_reference), 0), n_images - 1)
         preview_frame = result_images[preview_idx].unsqueeze(0)
 
-        # Uniformize batch output: pad smaller crops (image: edge replicate, mask: zeros).
-        # result_masks and pipe_masks are padded independently - in plain Chop the
-        # cropped_mask output is full-image while the pipe masks stay container-sized.
+        # Uniformize batch output: pad smaller crops (image: edge replicate, mask:
+        # zeros). The image batch (with its pipe masks, which share its size and the
+        # recorded pad amounts) and the cropped_mask batch are uniformized
+        # independently - in plain Chop the removed-area mask is larger than the crop.
         sizes = {(t.shape[0], t.shape[1]) for t in result_images}
         if len(sizes) > 1:
             oh = max(s[0] for s in sizes)
             ow = max(s[1] for s in sizes)
             result_images = [pad_img_to_size(img, oh, ow) for img in result_images]
-            result_masks = [pad_mask_to_size(msk, oh, ow) for msk in result_masks]
             pipe_masks = [pad_mask_to_size(msk, oh, ow) for msk in pipe_masks]
             for row in pipe_data:
                 row.extend([ow - int(row[4]), oh - int(row[5])])  # pad_right, pad_bottom
         else:
             for row in pipe_data:
                 row.extend([0, 0])
+        msizes = {(t.shape[0], t.shape[1]) for t in result_masks}
+        if len(msizes) > 1:
+            moh = max(s[0] for s in msizes)
+            mow = max(s[1] for s in msizes)
+            result_masks = [pad_mask_to_size(msk, moh, mow) for msk in result_masks]
 
         pipe = {
             "metadata": torch.tensor(pipe_data, dtype=torch.float32),
