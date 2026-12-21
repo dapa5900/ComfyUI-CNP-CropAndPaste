@@ -1,13 +1,13 @@
 [project]
-name = "comfyui-cnp-cropandpaste"
-description = "Crop and Paste custom nodes for ComfyUI — crop images to mask bboxes and paste them back with alpha blending"
-version = "0.9.0"
+name = "comfyui-cnp-cropchopandpaste"
+description = "Crop, Chop and Paste custom nodes for ComfyUI — cut image batches to mask regions (bbox or edge cut) and paste generated results back with alpha blending"
+version = "0.9.1"
 license = {text = "MIT"}
 
 [project.urls]
-Repository = "https://github.com/dapa5900/ComfyUI-CNP-CropAndPaste"
+Repository = "https://github.com/dapa5900/ComfyUI-CNP-CropChopAndPaste"
 
 [tool.comfy]
 PublisherId = ""
-DisplayName = "CNP Crop And Paste"
+DisplayName = "CNP CropChopAndPaste"
 Icon = ""
