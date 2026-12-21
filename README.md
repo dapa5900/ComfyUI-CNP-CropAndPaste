@@ -1,40 +1,31 @@
 # ComfyUI-CNP-CropChopAndPaste
 
-Two nodes that take the manual work out of "cut a region out, let an AI redo it, put it back". **CNP Crop** cuts an image — or an entire video frame batch — down to the part defined by a mask, in the shape your model expects. It passes everything needed for reassembly along in a pipe. **CNP Paste** composites the generated result back onto the original canvas, aligned to the pixel, without asking you to re-enter any of the crop settings.
-
-This is built around real inpainting pipelines: full-HD-plus frames, 96-frame videos, SAM masks that arrive at a different resolution, video models that emit one frame too many, and image models that silently change the crop size on the way through.
+This package provides two ComfyUI nodes for mask-driven region processing. CNP Crop extracts a region of an image or image sequence that is defined by a mask, in a geometry suitable for downstream models, and records all extraction parameters in a pipe data structure. CNP Paste uses that pipe to composite the processed region back onto the original image at its exact position. Together they allow external image or video models to operate on a reduced region without manual bookkeeping of position, size, or alignment.
 
 ## CNP Crop
 
-CNP Crop takes an image batch and a mask batch and produces the cropped region, the matching cropped mask, and a pipe (position, size and masks) for the later paste. A mask with a single entry is automatically broadcast over all frames, and masks detected at a different resolution than the image are rescaled so everything stays in original image space.
+CNP Crop accepts an image batch and a corresponding mask batch. A mask batch of size one is applied to all frames. Masks whose resolution differs from the image are rescaled to image resolution before processing.
 
-### Crop mode (default)
+**Crop mode** positions the crop box at the bounding box of the mask. `padding_mode` selects whether `padding_pixels` (absolute) or `padding_percent` (relative to the bounding-box diagonal) defines the margin, and `padding_direction` restricts that margin to one axis. `aspect_mode` and `aspect_custom` extend the box to a fixed aspect ratio; the area beyond the image boundary is filled according to `padding_color` (black, white, gray, or a custom hex or RGB value), while the mask remains zero there. `divisible_by` rounds all output dimensions to a multiple of the selected value. `resize_enabled` with `longer_side` rescales the crop so that its longest side matches the target.
 
-The classic behaviour: the crop box tightly wraps the mask's bounding box, plus optional padding in pixels or percent (percent is measured from the bbox diagonal, and can be restricted to one axis with `padding_direction`). The box can be grown to a fixed aspect ratio (`none` / `1:1` / custom `W:H`); if the grown box extends beyond the image, the extra area is filled — black by default, or white, mid-gray, or any color you enter (`padding_color_custom` accepts `#RRGGBB` or `r, g, b`). `divisible_by` keeps all dimensions clean multiples, and an optional resize maps the crop to a target longer side.
+**Chop mode** does not crop around the mask. It places a single cut line at the mask edge facing the direction given by `cut_side`, and the crop extends from that line to the opposite image edge. `invert_cut` selects the other side of the same line as the crop. The output mask is white within the masked region and black elsewhere, which makes it directly usable as an inpainting or outpainting mask. In this mode `aspect_mode` has no effect; `divisible_by` shortens the box at the image-edge side only, so the mask-side edge remains pixel-exact.
 
-### Chop mode
-
-Instead of a box around the mask, Chop draws a single cut line at the mask edge facing the chosen direction (`cut_side`: `down` / `up` / `left` / `right`) and crops from that line to the opposite image edge. With a head mask and `down`, everything above the chin becomes the container and everything below is cut away; switching `invert_cut` keeps the line exactly where it is and takes the other side instead — now you get everything below the chin while the head stays on the cut-away side. The output mask is always positive in the region that was chopped out and black everywhere else, so you can feed it straight into an inpainting or outpainting model. Padding applies at the cut line, `aspect_mode` is ignored, and `divisible_by` trims at the image edge so the mask-side edge stays pixel-exact.
-
-### Video batches
-
-For frame batches the box can follow each frame (`per_frame`), stay fixed over the whole batch (`union`, or `reference_fixed`/`reference_follow` based on a chosen `reference_frame`), and frames whose crops differ in size are padded so the batch always stacks. The `preview_frame` output returns the crop of any single frame — the `reference_frame` slider doubles as a frame picker, which makes eyeballing a 96-frame batch easy.
+**Batch behaviour** is controlled by `batch_box`: `per_frame` evaluates each frame individually, `union` uses one box covering all frames, and `reference_fixed` or `reference_follow` derive the box from the frame selected by `reference_frame`. Crops of differing sizes within a batch are padded so the batch can be stacked. The `preview_frame` output returns the crop of a single frame for inspection.
 
 ## CNP Paste
 
-CNP Paste takes the generated images and the pipe from CNP Crop and blends them back onto the original canvas using the cropped mask. It has exactly two adjustments: `mask_grow` (dilate/erode, runs on the GPU when available) and `mask_blur` (feathering). Everything else is deliberate automation: crops whose size changed in between (an upscaler, or a "2K" image model that actually returns ~2600 px) are scaled back to the expected size, uniformization padding is trimmed away exactly, batches with surplus frames — video models like H3 or Seedance often emit 97 frames for 96 — keep the first min(crop, pipe) entries, and paste boxes that overflow the image bounds are clipped cleanly.
+CNP Paste reassembles the processed images with the original. `mask_grow` enlarges (positive values) or shrinks (negative values) the blend mask, and `mask_blur` softens its edge; the default values 0, 0 preserve the original mask. The following corrections are applied automatically: incoming images whose size changed between crop and paste are restored to the recorded crop size, batch-uniformization padding is removed exactly, batch sizes that differ keep the first matching number of frames, and paste regions exceeding the image bounds are clipped.
 
 ## Installation
 
-**ComfyUI Manager:** search for "CNP CropChopAndPaste" and install.
+Via ComfyUI Manager: search for "CNP CropChopAndPaste". Manually:
 
-**Manual:**
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/dapa5900/ComfyUI-CNP-CropChopAndPaste.git
 ```
 
-Old workflows keep working across versions: widget values are stored by name, and every new widget loads with a default that reproduces the previous behaviour.
+Saved workflows remain compatible across versions; widgets introduced in later versions take default values that reproduce the previous behaviour.
 
 ## License
 
