@@ -20,7 +20,12 @@ CNP Paste reassembles the processed images with the original. `mask_mode` select
 
 ## Installation
 
-Via ComfyUI Manager: search for "CNP CropChopAndPaste". Manually:
+This package is not published on the Comfy Registry, so the Manager's node search will not list it. Install it via its Git URL instead:
+
+**ComfyUI Manager:** "Install via Git URL" →
+`https://github.com/dapa5900/ComfyUI-CNP-CropChopAndPaste.git`
+
+**Manual:**
 
 ```bash
 cd ComfyUI/custom_nodes
